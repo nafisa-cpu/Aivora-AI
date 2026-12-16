@@ -1,0 +1,102 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aivora
+      POSTGRES_USER: ${POSTGRES_USER:-aivora_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - backend_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-aivora_user} -d aivora"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Private Ollama inference node — NEVER exposed to the public internet (no ports published)
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+    networks:
+      - ai_internal
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  # Lightweight reverse proxy enforcing private shared-secret auth in front of Ollama
+  ai-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      ollama:
+        condition: service_healthy
+    volumes:
+      - ./ai-gateway.conf.template:/etc/nginx/templates/default.conf.template:ro
+    environment:
+      HOSTED_OLLAMA_API_KEY: ${HOSTED_OLLAMA_API_KEY:?Set HOSTED_OLLAMA_API_KEY}
+    networks:
+      - ai_internal
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/backend.Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_healthy
+    env_file:
+      - ../.env.production
+    environment:
+      APP_ENV: production
+      AI_PROVIDER: hosted_ollama
+      HOSTED_OLLAMA_BASE_URL: http://ai-gateway:8080
+      UPLOAD_DIR: /var/lib/aivora/uploads
+      DATA_DIR: /var/lib/aivora/data
+    volumes:
+      - uploads_data:/var/lib/aivora/uploads
+      - backend_data:/var/lib/aivora/data
+    networks:
+      - backend_internal
+      - ai_internal
+      - web_edge
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deploy/frontend.Dockerfile
+      args:
+        VITE_API_BASE: /api
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./certs:/etc/nginx/certs:ro
+    networks:
+      - web_edge
+
+volumes:
+  postgres_data:
+  uploads_data:
+  backend_data:
+  ollama_models:
+
+networks:
+  web_edge:
+    driver: bridge
+  backend_internal:
+    internal: true
+  ai_internal:
+    internal: true

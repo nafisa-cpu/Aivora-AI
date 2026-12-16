@@ -1,0 +1,74 @@
+
+# ==========================================
+# AIVORA - GITIGNORE
+# ==========================================
+
+# Environment Variables & Secrets
+.env
+.env.*
+!.env.example
+*.env.local
+backend/.env
+.dev_secret
+**/.dev_secret
+.streamlit/secrets.toml
+secrets.toml
+
+# Python Cache & Compiled Files
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Databases & Runtime Storage
+*.db
+*.sqlite
+*.sqlite3
+backend/app/data/
+backend/data/
+uploads/
+generated_files/
+*.faiss
+*.index
+
+# Node.js & Frontend
+node_modules/
+dist/
+build/
+.vite/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Logs
+*.log
+logs/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Temporary Files
+*.tmp
+*.temp
+*.bak
+*.swp
+
+# Testing & Coverage
+.coverage
+htmlcov/
+.tox/
+.nox/
+
+# Local Model Files
+*.gguf
+*.safetensors
+*.onnx

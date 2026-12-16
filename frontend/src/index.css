@@ -1,0 +1,148 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-primary: #f8fafc;
+    --bg-secondary: #ffffff;
+    --bg-panel: #f1f5f9;
+    --border-color: #e2e8f0;
+    --text-primary: #0f172a;
+    --text-secondary: #475569;
+  }
+
+  .dark {
+    --bg-primary: #060913;
+    --bg-secondary: #0b1120;
+    --bg-panel: #11182c;
+    --border-color: #1e2943;
+    --text-primary: #f1f5f9;
+    --text-secondary: #94a3b8;
+  }
+
+  body {
+    background-color: var(--bg-primary);
+    color: var(--text-primary);
+    font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(34, 211, 238, 0.45);
+}
+
+/* Markdown prose & syntax highlighting overrides */
+.aivora-markdown p {
+  margin-bottom: 0.75rem;
+  line-height: 1.65;
+}
+
+.aivora-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.aivora-markdown ul,
+.aivora-markdown ol {
+  margin: 0.5rem 0 0.75rem 1.25rem;
+}
+
+.aivora-markdown ul {
+  list-style-type: disc;
+}
+
+.aivora-markdown ol {
+  list-style-type: decimal;
+}
+
+.aivora-markdown li {
+  margin-bottom: 0.25rem;
+}
+
+.aivora-markdown h1,
+.aivora-markdown h2,
+.aivora-markdown h3 {
+  font-weight: 600;
+  margin: 1rem 0 0.5rem;
+}
+
+.aivora-markdown h1 { font-size: 1.25rem; }
+.aivora-markdown h2 { font-size: 1.125rem; }
+.aivora-markdown h3 { font-size: 1rem; }
+
+.aivora-markdown table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.875rem;
+}
+
+.aivora-markdown th,
+.aivora-markdown td {
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+}
+
+.aivora-markdown blockquote {
+  border-left: 3px solid #22d3ee;
+  padding-left: 0.75rem;
+  margin: 0.75rem 0;
+  opacity: 0.85;
+}
+
+.aivora-markdown a {
+  color: #22d3ee;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+/* Highlight.js dark/clean tokens */
+.hljs {
+  color: #e2e8f0;
+  background: transparent;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-title,
+.hljs-section,
+.hljs-doctag,
+.hljs-type,
+.hljs-name,
+.hljs-strong {
+  color: #c084fc;
+}
+.hljs-string,
+.hljs-title.class_,
+.hljs-title.function_,
+.hljs-attr {
+  color: #22d3ee;
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-variable,
+.hljs-template-variable {
+  color: #60a5fa;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}

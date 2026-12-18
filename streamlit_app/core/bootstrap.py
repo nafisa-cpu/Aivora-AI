@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 from pathlib import Path
@@ -23,11 +24,15 @@ _PLACEHOLDERS = {
     "your_key_here",
     "your_google_ai_studio_api_key_here",
     "your_cloudflare_account_id",
+    "your-cloudflare-account-id",
     "your_cloudflare_api_token",
+    "your-cloudflare-api-token",
+    "changeme",
     "change-me-to-a-long-random-secret-key",
     "replace-with-a-long-random-secret",
     "replace_with_long_random_secret",
     "replace_with_a_long_random_secret_key_min_32_chars",
+    "replace_me",
 }
 
 _MANAGED_ENV_KEYS = (
@@ -62,6 +67,57 @@ _MANAGED_ENV_KEYS = (
 
 _BOOTSTRAP_LOCK = threading.Lock()
 _CACHED_STATUS: Optional[dict[str, Any]] = None
+_LAST_RUNTIME_FINGERPRINT: Optional[str] = None
+_LAST_SECRETS_SOURCE: str = "env_or_local_dotenv"
+
+_MANAGED_ENV_LOOKUP = {k.upper(): k for k in _MANAGED_ENV_KEYS}
+
+_TOP_LEVEL_KEY_ALIASES = {
+    "CF_ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+    "CF_API_TOKEN": "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_TOKEN": "CLOUDFLARE_API_TOKEN",
+}
+
+_SECTION_KEY_ALIASES: dict[str, dict[str, str]] = {
+    "cloudflare": {
+        "ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+        "CF_ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_ACCOUNT_ID": "CLOUDFLARE_ACCOUNT_ID",
+        "API_TOKEN": "CLOUDFLARE_API_TOKEN",
+        "TOKEN": "CLOUDFLARE_API_TOKEN",
+        "CF_API_TOKEN": "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_API_TOKEN": "CLOUDFLARE_API_TOKEN",
+        "IMAGE_MODEL": "CLOUDFLARE_IMAGE_MODEL",
+        "CLOUDFLARE_IMAGE_MODEL": "CLOUDFLARE_IMAGE_MODEL",
+        "EDIT_MODEL": "CLOUDFLARE_IMAGE_EDIT_MODEL",
+        "IMAGE_EDIT_MODEL": "CLOUDFLARE_IMAGE_EDIT_MODEL",
+        "CLOUDFLARE_IMAGE_EDIT_MODEL": "CLOUDFLARE_IMAGE_EDIT_MODEL",
+        "TIMEOUT": "CLOUDFLARE_TIMEOUT_SECONDS",
+        "TIMEOUT_SECONDS": "CLOUDFLARE_TIMEOUT_SECONDS",
+        "CLOUDFLARE_TIMEOUT_SECONDS": "CLOUDFLARE_TIMEOUT_SECONDS",
+    },
+    "gemini": {
+        "API_KEY": "GEMINI_API_KEY",
+        "GEMINI_API_KEY": "GEMINI_API_KEY",
+        "MODEL": "GEMINI_MODEL",
+        "GEMINI_MODEL": "GEMINI_MODEL",
+        "FALLBACK_MODELS": "GEMINI_FALLBACK_MODELS",
+        "GEMINI_FALLBACK_MODELS": "GEMINI_FALLBACK_MODELS",
+        "TIMEOUT": "GEMINI_TIMEOUT_SECONDS",
+        "TIMEOUT_SECONDS": "GEMINI_TIMEOUT_SECONDS",
+        "GEMINI_TIMEOUT_SECONDS": "GEMINI_TIMEOUT_SECONDS",
+    },
+    "supabase": {
+        "URL": "SUPABASE_URL",
+        "SUPABASE_URL": "SUPABASE_URL",
+        "SERVICE_ROLE_KEY": "SUPABASE_SERVICE_ROLE_KEY",
+        "KEY": "SUPABASE_SERVICE_ROLE_KEY",
+        "SUPABASE_SERVICE_ROLE_KEY": "SUPABASE_SERVICE_ROLE_KEY",
+        "STORAGE_BUCKET": "SUPABASE_STORAGE_BUCKET",
+        "BUCKET": "SUPABASE_STORAGE_BUCKET",
+        "SUPABASE_STORAGE_BUCKET": "SUPABASE_STORAGE_BUCKET",
+    },
+}
 
 
 def ensure_backend_path() -> Path:
@@ -118,9 +174,84 @@ def _read_streamlit_secrets() -> dict[str, Any]:
         import streamlit as st
 
         raw = st.secrets
+        if hasattr(raw, "to_dict"):
+            data = raw.to_dict()
+            if isinstance(data, dict):
+                return data
         return {k: raw[k] for k in raw.keys()}
     except Exception:
         return {}
+
+
+def _is_configured_value(val: Optional[str]) -> bool:
+    cleaned = (val or "").strip()
+    return bool(cleaned) and cleaned.lower() not in _PLACEHOLDERS
+
+
+def _flatten_secrets_dict(raw_secrets: dict[str, Any]) -> dict[str, Any]:
+    """
+    Normalize flat keys, case-insensitive keys, common aliases, and nested TOML tables
+    ([cloudflare], [gemini], [supabase], [secrets], [env], [default]) from st.secrets.
+    """
+    flat: dict[str, Any] = {}
+    if not isinstance(raw_secrets, dict):
+        return flat
+
+    # Pass 1: nested tables first so explicit top-level keys take precedence if both exist
+    for section_key, section_val in raw_secrets.items():
+        if not isinstance(section_val, dict):
+            continue
+        sec_lower = str(section_key).strip().lower()
+        if sec_lower in ("postgres", "postgresql"):
+            flat[sec_lower] = dict(section_val)
+            continue
+
+        sec_aliases = _SECTION_KEY_ALIASES.get(sec_lower, {})
+        for sub_k, sub_v in section_val.items():
+            if not isinstance(sub_v, (str, int, float, bool)):
+                continue
+            up = str(sub_k).strip().upper()
+            target = (
+                sec_aliases.get(up)
+                or _MANAGED_ENV_LOOKUP.get(up)
+                or _TOP_LEVEL_KEY_ALIASES.get(up)
+            )
+            if target:
+                sval = str(sub_v).strip()
+                if sval or target not in flat:
+                    flat[target] = sval
+
+    # Pass 2: top-level keys (exact/case-insensitive managed keys + aliases)
+    for k, v in raw_secrets.items():
+        if isinstance(v, dict):
+            continue
+        if not isinstance(v, (str, int, float, bool)):
+            continue
+        raw_k = str(k).strip()
+        up = raw_k.upper()
+        target = _MANAGED_ENV_LOOKUP.get(up) or _TOP_LEVEL_KEY_ALIASES.get(up) or raw_k
+        sval = str(v).strip()
+        # Preserve exact key too (for POSTGRES_HOST etc.)
+        if sval or target not in flat:
+            flat[target] = sval
+        if raw_k != target and (sval or raw_k not in flat):
+            flat[raw_k] = sval
+
+    # Support GOOGLE_API_KEY fallback only when GEMINI_API_KEY is missing/placeholder
+    if not _is_configured_value(str(flat.get("GEMINI_API_KEY") or "")):
+        gk = str(raw_secrets.get("GOOGLE_API_KEY") or raw_secrets.get("google_api_key") or "").strip()
+        if _is_configured_value(gk):
+            flat["GEMINI_API_KEY"] = gk
+
+    return flat
+
+
+def _compute_runtime_fingerprint(st_secrets_flat: dict[str, Any]) -> str:
+    h = hashlib.sha256()
+    for k in _MANAGED_ENV_KEYS:
+        h.update(f"S:{k}={st_secrets_flat.get(k, '')}\n".encode("utf-8", errors="ignore"))
+        h.update(f"E:{k}={os.environ.get(k, '')}\n".encode("utf-8", errors="ignore"))
+    return h.hexdigest()
 
 
 def _build_postgres_url_from_parts(source: dict[str, Any]) -> str:
@@ -174,7 +305,8 @@ def configure_environment(secrets_override: Optional[dict[str, Any]] = None) -> 
     """
     ensure_backend_path()
 
-    st_secrets = dict(secrets_override) if secrets_override is not None else _read_streamlit_secrets()
+    st_secrets_raw = dict(secrets_override) if secrets_override is not None else _read_streamlit_secrets()
+    st_secrets = _flatten_secrets_dict(st_secrets_raw)
     local_env = {
         **_parse_dotenv(BACKEND_ROOT / ".env"),
         **_parse_dotenv(STREAMLIT_APP_DIR / ".env"),
@@ -183,13 +315,18 @@ def configure_environment(secrets_override: Optional[dict[str, Any]] = None) -> 
     merged: dict[str, Any] = {}
     for k, v in local_env.items():
         if v is not None:
-            merged[k] = v
+            merged[k] = v.strip() if isinstance(v, str) else v
     for k, v in os.environ.items():
         if v is not None and v != "":
-            merged[k] = v
+            merged[k] = v.strip() if isinstance(v, str) else v
     for k, v in st_secrets.items():
         if isinstance(v, (str, int, float, bool)):
-            merged[k] = str(v)
+            sval = str(v).strip()
+            # In normal runtime (no explicit secrets_override), avoid letting a blank string
+            # in a template overwrite an existing non-empty value from env/.env; explicit ""
+            # in test overrides or cleared keys still applies cleanly.
+            if sval or secrets_override is not None or k not in merged:
+                merged[k] = sval
         elif isinstance(v, dict):
             merged[k] = dict(v)
 
@@ -218,12 +355,81 @@ def configure_environment(secrets_override: Optional[dict[str, Any]] = None) -> 
         if key in merged and isinstance(merged[key], str):
             os.environ[key] = merged[key]
 
+    global _LAST_SECRETS_SOURCE
+    _LAST_SECRETS_SOURCE = "streamlit_secrets" if bool(st_secrets) else "env_or_local_dotenv"
+
     return {
         "data_dir": str(data_dir),
         "upload_dir": str(upload_dir),
         "storage_backend": "postgresql" if normalized_db_url.startswith("postgresql") else "sqlite",
-        "secrets_source": "streamlit_secrets" if bool(st_secrets) else "env_or_local_dotenv",
+        "secrets_source": _LAST_SECRETS_SOURCE,
     }
+
+
+def get_credential_diagnostics() -> dict[str, Any]:
+    """Return safe boolean diagnostics for configured API keys/secrets without exposing any values."""
+    ensure_backend_path()
+    from app.config import get_settings
+
+    settings = get_settings()
+    gem_val = os.environ.get("GEMINI_API_KEY") or settings.GEMINI_API_KEY
+    cf_id_val = os.environ.get("CLOUDFLARE_ACCOUNT_ID") or settings.CLOUDFLARE_ACCOUNT_ID
+    cf_tok_val = os.environ.get("CLOUDFLARE_API_TOKEN") or settings.CLOUDFLARE_API_TOKEN
+    db_val = (os.environ.get("DATABASE_URL") or settings.DATABASE_URL or "").strip().lower()
+
+    gem_ok = _is_configured_value(gem_val)
+    cf_id_ok = _is_configured_value(cf_id_val)
+    cf_tok_ok = _is_configured_value(cf_tok_val)
+    return {
+        "gemini_api_key_configured": gem_ok,
+        "cloudflare_account_id_configured": cf_id_ok,
+        "cloudflare_api_token_configured": cf_tok_ok,
+        "cloudflare_configured": cf_id_ok and cf_tok_ok,
+        "database_url_configured": db_val.startswith("postgresql"),
+        "secrets_source": _LAST_SECRETS_SOURCE,
+    }
+
+
+def ensure_cloudflare_credentials_loaded() -> dict[str, Any]:
+    """
+    Sync Cloudflare secrets from st.secrets into os.environ and refresh cached backend Settings
+    if needed (e.g. after Secrets updates on Streamlit Community Cloud). Never logs secret values.
+    """
+    ensure_backend_path()
+    from app.config import get_settings
+
+    st_flat = _flatten_secrets_dict(_read_streamlit_secrets())
+    changed = False
+    cf_keys = (
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_IMAGE_MODEL",
+        "CLOUDFLARE_IMAGE_EDIT_MODEL",
+        "CLOUDFLARE_TIMEOUT_SECONDS",
+    )
+    for k in cf_keys:
+        val = str(st_flat.get(k) or "").strip()
+        if val and os.environ.get(k, "") != val:
+            os.environ[k] = val
+            changed = True
+
+    settings = get_settings()
+    if (
+        changed
+        or (os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip() != (settings.CLOUDFLARE_ACCOUNT_ID or "").strip())
+        or (os.environ.get("CLOUDFLARE_API_TOKEN", "").strip() != (settings.CLOUDFLARE_API_TOKEN or "").strip())
+    ):
+        get_settings.cache_clear()
+
+    diag = get_credential_diagnostics()
+    logger.info(
+        "Credential check (source=%s): gemini=%s, cf_account_id=%s, cf_api_token=%s",
+        diag["secrets_source"],
+        diag["gemini_api_key_configured"],
+        diag["cloudflare_account_id_configured"],
+        diag["cloudflare_api_token_configured"],
+    )
+    return diag
 
 
 def bootstrap_runtime(
@@ -232,12 +438,26 @@ def bootstrap_runtime(
     secrets_override: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Initialize settings, database engine/tables, and return non-secret health metadata."""
-    global _CACHED_STATUS
+    global _CACHED_STATUS, _LAST_RUNTIME_FINGERPRINT
     with _BOOTSTRAP_LOCK:
-        if _CACHED_STATUS is not None and not force_reload and secrets_override is None:
+        current_fp = (
+            _compute_runtime_fingerprint(_flatten_secrets_dict(_read_streamlit_secrets()))
+            if secrets_override is None
+            else None
+        )
+        if (
+            _CACHED_STATUS is not None
+            and not force_reload
+            and secrets_override is None
+            and current_fp == _LAST_RUNTIME_FINGERPRINT
+        ):
             return dict(_CACHED_STATUS)
 
         env_info = configure_environment(secrets_override=secrets_override)
+        if secrets_override is None:
+            _LAST_RUNTIME_FINGERPRINT = _compute_runtime_fingerprint(
+                _flatten_secrets_dict(_read_streamlit_secrets())
+            )
 
         from app.config import get_settings
         import app.ai.gemini_provider as gemini_mod
@@ -275,6 +495,16 @@ def bootstrap_runtime(
 
         gem_key = (settings.GEMINI_API_KEY or "").strip()
         gemini_configured = bool(gem_key) and gem_key.lower() not in _PLACEHOLDERS
+        diagnostics = get_credential_diagnostics()
+        logger.info(
+            "AIVORA bootstrap ready (env=%s, source=%s, gemini=%s, cf_id=%s, cf_token=%s, db=%s)",
+            settings.APP_ENV,
+            env_info["secrets_source"],
+            diagnostics["gemini_api_key_configured"],
+            diagnostics["cloudflare_account_id_configured"],
+            diagnostics["cloudflare_api_token_configured"],
+            env_info["storage_backend"],
+        )
 
         status = {
             "app_name": settings.APP_NAME,
@@ -286,8 +516,11 @@ def bootstrap_runtime(
             "gemini_configured": gemini_configured,
             "gemini_model": settings.effective_gemini_model,
             "cloudflare_configured": has_valid_cloudflare_credentials(),
+            "cloudflare_account_id_configured": diagnostics["cloudflare_account_id_configured"],
+            "cloudflare_api_token_configured": diagnostics["cloudflare_api_token_configured"],
             "cloudflare_image_model": settings.effective_cloudflare_image_model,
             "cloudflare_edit_model": settings.effective_cloudflare_image_edit_model,
+            "diagnostics": diagnostics,
             "embedding_mode": embedding_engine.mode,
             "web_search_provider": settings.WEB_SEARCH_PROVIDER,
             "secrets_source": env_info["secrets_source"],

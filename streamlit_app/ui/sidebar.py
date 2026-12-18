@@ -157,6 +157,16 @@ def render_sidebar(
             st.session_state["gemini_probe"] = on_probe_gemini(selected_model, True)
             st.rerun()
 
+        cf_id_ok = runtime.get("cloudflare_account_id_configured", runtime.get("cloudflare_configured", False))
+        cf_tok_ok = runtime.get("cloudflare_api_token_configured", runtime.get("cloudflare_configured", False))
+        if cf_id_ok and cf_tok_ok:
+            st.caption("Cloudflare Images: Ready")
+        else:
+            st.caption(
+                f"Cloudflare Images: Not Configured "
+                f"(ID: {'OK' if cf_id_ok else 'Missing'}, Token: {'OK' if cf_tok_ok else 'Missing'})"
+            )
+
         db_label = "PostgreSQL" if runtime["storage_backend"] == "postgresql" else "SQLite"
         obj_mode = runtime.get("object_storage_mode", "sqlite_blob")
         obj_labels = {

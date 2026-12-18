@@ -7,6 +7,7 @@ from typing import Any, Callable
 import streamlit as st
 
 from app.database.session import SessionLocal
+from core.bootstrap import bootstrap_runtime, ensure_cloudflare_credentials_loaded
 from core.session_auth import (
     AuthServiceError,
     delete_account,
@@ -402,6 +403,21 @@ def render_settings_panel(
         st.session_state["gemini_probe"] = on_probe_gemini(pref_model, False)
         st.session_state["flash_success"] = "Settings saved."
         st.rerun()
+
+    st.divider()
+    with st.expander("Credential & Environment Diagnostics", expanded=False):
+        diag = ensure_cloudflare_credentials_loaded()
+        st.caption(
+            f"Secrets Source: `{diag['secrets_source']}` • "
+            f"GEMINI_API_KEY: **{'Configured' if diag['gemini_api_key_configured'] else 'Missing'}** • "
+            f"CLOUDFLARE_ACCOUNT_ID: **{'Configured' if diag['cloudflare_account_id_configured'] else 'Missing'}** • "
+            f"CLOUDFLARE_API_TOKEN: **{'Configured' if diag['cloudflare_api_token_configured'] else 'Missing'}** • "
+            f"PostgreSQL URL: **{'Configured' if diag['database_url_configured'] else 'SQLite Fallback'}**"
+        )
+        if st.button("Reload Streamlit Secrets", key="btn_reload_secrets"):
+            bootstrap_runtime(force_reload=True)
+            st.session_state["flash_success"] = "Reloaded runtime configuration from Secrets/environment."
+            st.rerun()
 
     st.divider()
     st.markdown("#### Danger Zone")

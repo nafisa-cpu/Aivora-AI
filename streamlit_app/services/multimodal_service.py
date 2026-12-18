@@ -23,10 +23,13 @@ from app.models.entities import (
 from app.security.guards import safe_user_storage_dir, sanitize_filename, validate_image_upload
 from app.services.documents import process_and_store_document, retrieve_relevant_chunks
 from app.services.image_generation import (
+    ImageGenerationError,
     edit_image_with_cloudflare,
     generate_image_with_cloudflare,
+    has_valid_cloudflare_credentials,
 )
 from core.async_bridge import run_async
+from core.bootstrap import ensure_cloudflare_credentials_loaded
 from services.object_storage import (
     delete_persistent_object,
     load_persistent_object,
@@ -367,6 +370,39 @@ def _persist_generated_image_blob(db: Session, user_id: int, img_res: dict[str, 
     return img_res
 
 
+def _format_cloudflare_missing_message(diag: dict[str, Any], *, is_edit: bool = False) -> str:
+    id_state = "Configured" if diag.get("cloudflare_account_id_configured") else "Missing"
+    tok_state = "Configured" if diag.get("cloudflare_api_token_configured") else "Missing"
+    source = diag.get("secrets_source", "env_or_local_dotenv")
+    action = "image editing" if is_edit else "image generation"
+    return (
+        f"Cloudflare Workers AI credentials are not configured for {action} "
+        f"(CLOUDFLARE_ACCOUNT_ID: {id_state}, CLOUDFLARE_API_TOKEN: {tok_state}; source: {source}). "
+        "Add both keys in Streamlit Community Cloud -> App settings -> Secrets "
+        "(or streamlit_app/.streamlit/secrets.toml locally) and save."
+    )
+
+
+def _normalize_cloudflare_error(exc: ImageGenerationError, diag: dict[str, Any], *, is_edit: bool = False) -> ImageGenerationError:
+    msg = str(exc)
+    if "not configured" in msg.lower():
+        return ImageGenerationError(
+            _format_cloudflare_missing_message(diag, is_edit=is_edit),
+            status_code=getattr(exc, "status_code", 503),
+        )
+    if "backend/.env" in msg or "restart the backend" in msg.lower():
+        id_state = "Configured" if diag.get("cloudflare_account_id_configured") else "Missing"
+        tok_state = "Configured" if diag.get("cloudflare_api_token_configured") else "Missing"
+        return ImageGenerationError(
+            "Cloudflare API authentication failed "
+            f"(CLOUDFLARE_ACCOUNT_ID: {id_state}, CLOUDFLARE_API_TOKEN: {tok_state}). "
+            "Verify both credentials in Streamlit Community Cloud -> App settings -> Secrets "
+            "(or streamlit_app/.streamlit/secrets.toml locally).",
+            status_code=getattr(exc, "status_code", 503),
+        )
+    return exc
+
+
 def run_image_generation(
     db: Session,
     user_id: int,
@@ -376,10 +412,16 @@ def run_image_generation(
     user = db.query(User).filter(User.id == user_id).first()
     if user is None:
         raise ValueError("Authenticated user not found.")
-    res = run_async(
-        generate_image_with_cloudflare(prompt=prompt, current_user=user, db=db, requested_model=model),
-        timeout=90.0,
-    )
+    diag = ensure_cloudflare_credentials_loaded()
+    if not (diag.get("cloudflare_configured") and has_valid_cloudflare_credentials()):
+        raise ImageGenerationError(_format_cloudflare_missing_message(diag, is_edit=False), status_code=503)
+    try:
+        res = run_async(
+            generate_image_with_cloudflare(prompt=prompt, current_user=user, db=db, requested_model=model),
+            timeout=90.0,
+        )
+    except ImageGenerationError as exc:
+        raise _normalize_cloudflare_error(exc, diag, is_edit=False) from exc
     return _persist_generated_image_blob(db, user_id, res)
 
 
@@ -398,18 +440,24 @@ def run_image_editing(
     if img_data is None:
         raise ValueError("Source image not found or belongs to another account.")
     raw_bytes, mime_type, _fn = img_data
-    res = run_async(
-        edit_image_with_cloudflare(
-            prompt=prompt,
-            source_bytes=raw_bytes,
-            source_mime=mime_type,
-            current_user=user,
-            db=db,
-            source_image_id=source_image_id,
-            requested_model=model,
-        ),
-        timeout=90.0,
-    )
+    diag = ensure_cloudflare_credentials_loaded()
+    if not (diag.get("cloudflare_configured") and has_valid_cloudflare_credentials()):
+        raise ImageGenerationError(_format_cloudflare_missing_message(diag, is_edit=True), status_code=503)
+    try:
+        res = run_async(
+            edit_image_with_cloudflare(
+                prompt=prompt,
+                source_bytes=raw_bytes,
+                source_mime=mime_type,
+                current_user=user,
+                db=db,
+                source_image_id=source_image_id,
+                requested_model=model,
+            ),
+            timeout=90.0,
+        )
+    except ImageGenerationError as exc:
+        raise _normalize_cloudflare_error(exc, diag, is_edit=True) from exc
     return _persist_generated_image_blob(db, user_id, res)
 
 

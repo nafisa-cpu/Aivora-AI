@@ -351,3 +351,116 @@ def test_streamlit_apptest_renders_stage4_cleanly(tmp_path: Path):
     at.run()
     assert not at.exception
     assert any("AIVORA" in getattr(m, "value", "") for m in at.markdown)
+
+
+def test_cloudflare_streamlit_secrets_loading_hot_reload_and_safe_diagnostics(tmp_path: Path, monkeypatch):
+    import httpx
+    import core.bootstrap as boot_mod
+    boot_mod.ensure_backend_path()
+    import app.config as cfg_mod
+    from app.database.session import SessionLocal
+    import app.services.image_generation as ig_mod
+    from services.multimodal_service import run_image_generation
+
+    # Simulate Streamlit Community Cloud environment without local AIVORA/backend/.env
+    monkeypatch.setattr(boot_mod, "_parse_dotenv", lambda _p: {})
+    monkeypatch.setitem(cfg_mod.Settings.model_config, "env_file", None)
+    cfg_mod.get_settings.cache_clear()
+
+    data_dir = tmp_path / "cf_cloud_data"
+    upload_dir = tmp_path / "cf_cloud_uploads"
+    db_file = data_dir / "cf_cloud.db"
+
+    for k in (
+        "GEMINI_API_KEY",
+        "CLOUDFLARE_ACCOUNT_ID",
+        "CLOUDFLARE_API_TOKEN",
+        "CLOUDFLARE_IMAGE_MODEL",
+        "DATABASE_URL",
+        "DATA_DIR",
+        "UPLOAD_DIR",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # Simulate environment without local .env when testing st.secrets precedence
+    active_secrets: dict[str, object] = {
+        "APP_ENV": "production",
+        "SECRET_KEY": "stage4-cloud-test-secret-key-32-chars-ok",
+        "GEMINI_API_KEY": "AIzaSyStage4CloudTestNeverReal123",
+        "DATABASE_URL": f"sqlite:///{db_file.as_posix()}",
+        "DATA_DIR": str(data_dir),
+        "UPLOAD_DIR": str(upload_dir),
+    }
+    monkeypatch.setattr(boot_mod, "_read_streamlit_secrets", lambda: dict(active_secrets))
+
+    # Boot 1: Gemini present, Cloudflare initially absent
+    s1 = bootstrap_runtime(force_reload=True)
+    assert s1["secrets_source"] == "streamlit_secrets"
+    assert s1["gemini_configured"] is True
+    assert s1["cloudflare_configured"] is False
+    assert s1["cloudflare_account_id_configured"] is False
+    assert s1["cloudflare_api_token_configured"] is False
+
+    # Partial token only -> safe boolean error, never mentions backend/.env or secret values
+    active_secrets["CLOUDFLARE_API_TOKEN"] = "cf_secret_tok_test_value_999"
+    with SessionLocal() as db:
+        _, u = register_account(
+            db,
+            username="cf_cloud_user",
+            email="cf_cloud@example.com",
+            full_name="CF Cloud",
+            password="StrongPassword!9",
+        )
+        with pytest.raises(ig_mod.ImageGenerationError) as exc_missing:
+            run_image_generation(db, u["id"], "Generate a sunrise over mountains")
+        msg = str(exc_missing.value)
+        assert "CLOUDFLARE_ACCOUNT_ID: Missing" in msg
+        assert "CLOUDFLARE_API_TOKEN: Configured" in msg
+        assert "App settings -> Secrets" in msg
+        assert "backend/.env" not in msg
+        assert "cf_secret_tok_test_value_999" not in msg
+
+    # Boot 2 (rerun WITHOUT force_reload=True): user adds nested [cloudflare] credentials
+    active_secrets["cloudflare"] = {
+        "account_id": "cf_acct_cloud_table_456",
+        "api_token": "cf_secret_tok_test_value_999",
+    }
+    s2 = bootstrap_runtime(force_reload=False)
+    assert s2["cloudflare_configured"] is True
+    assert s2["cloudflare_account_id_configured"] is True
+    assert s2["cloudflare_api_token_configured"] is True
+    assert "cf_acct_cloud_table_456" not in str(s2)
+    assert "cf_secret_tok_test_value_999" not in str(s2)
+
+    # Verify real Cloudflare client receives st.secrets credentials without backend/.env
+    buf = io.BytesIO()
+    Image.new("RGB", (16, 16), color=(20, 140, 220)).save(buf, format="JPEG")
+    jpeg_bytes = buf.getvalue()
+
+    captured_requests: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append((str(request.url), request.headers.get("authorization", "")))
+        return httpx.Response(200, content=jpeg_bytes, headers={"content-type": "image/jpeg"})
+
+    monkeypatch.setattr(ig_mod, "_get_cf_http_client", lambda _t: httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+    with SessionLocal() as db:
+        img_res = run_image_generation(db, u["id"], "Generate a futuristic blue ocean")
+        assert isinstance(img_res.get("image_id"), int)
+        assert len(captured_requests) == 1
+        assert "cf_acct_cloud_table_456" in captured_requests[0][0]
+        assert captured_requests[0][1] == "Bearer cf_secret_tok_test_value_999"
+
+    # Verify 401/403 from Cloudflare also rewrites backend/.env wording to Streamlit Secrets
+    def auth_fail_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"errors": [{"code": 10000, "message": "Authentication error"}]})
+
+    monkeypatch.setattr(ig_mod, "_get_cf_http_client", lambda _t: httpx.AsyncClient(transport=httpx.MockTransport(auth_fail_handler)))
+    with SessionLocal() as db:
+        with pytest.raises(ig_mod.ImageGenerationError) as exc_auth:
+            run_image_generation(db, u["id"], "Generate a red balloon")
+        auth_msg = str(exc_auth.value)
+        assert "App settings -> Secrets" in auth_msg
+        assert "backend/.env" not in auth_msg
+        assert "cf_secret_tok_test_value_999" not in auth_msg

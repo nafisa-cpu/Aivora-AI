@@ -1,0 +1,100 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; padding: 6px 2px; background: transparent; color: #e2e8f0; }
+    .geo-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 10px 14px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .geo-msg { font-size: 13px; line-height: 1.4; color: #cbd5e1; }
+    .geo-actions { display: flex; gap: 8px; flex-shrink: 0; }
+    button {
+      border: 0; border-radius: 8px; padding: 7px 12px; font-size: 12.5px; font-weight: 600;
+      cursor: pointer; transition: opacity 0.15s ease;
+    }
+    button:hover { opacity: 0.9; }
+    .btn-primary { background: linear-gradient(135deg, #06b6d4, #6366f1); color: #ffffff; }
+    .btn-ghost { background: rgba(148, 163, 184, 0.18); color: #e2e8f0; }
+  </style>
+</head>
+<body>
+  <div class="geo-bar">
+    <div id="status" class="geo-msg">Requesting browser location permission for nearby recommendations...</div>
+    <div class="geo-actions">
+      <button id="shareBtn" class="btn-primary" type="button">Share Location</button>
+      <button id="skipBtn" class="btn-ghost" type="button">Enter City Instead</button>
+    </div>
+  </div>
+  <script>
+    let sentNonce = "";
+    let currentNonce = "";
+
+    function postToStreamlit(type, payload) {
+      window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, payload || {}), "*");
+    }
+
+    function sendResult(obj) {
+      if (currentNonce && sentNonce === currentNonce) return;
+      sentNonce = currentNonce || String(Date.now());
+      postToStreamlit("streamlit:setComponentValue", { value: Object.assign({ nonce: currentNonce }, obj) });
+    }
+
+    function requestBrowserLocation() {
+      const statusEl = document.getElementById("status");
+      if (!navigator.geolocation) {
+        statusEl.textContent = "Browser geolocation is not supported on this device.";
+        sendResult({ status: "unsupported", reason: "Browser geolocation API unavailable." });
+        return;
+      }
+      statusEl.textContent = "Checking browser location permission...";
+      navigator.geolocation.getCurrentPosition(
+        function (pos) {
+          statusEl.textContent = "Location shared for nearby search.";
+          sendResult({
+            status: "granted",
+            lat: pos.coords.latitude,
+            lon: pos.coords.longitude,
+            accuracy: pos.coords.accuracy || null
+          });
+        },
+        function (err) {
+          const denied = err && err.code === 1;
+          const st = denied ? "denied" : "unavailable";
+          statusEl.textContent = denied
+            ? "Location permission denied. You can enter your city or area in chat."
+            : "Location unavailable right now. You can enter your city or area in chat.";
+          sendResult({ status: st, reason: (err && err.message) || st });
+        },
+        { enableHighAccuracy: false, timeout: 7000, maximumAge: 300000 }
+      );
+    }
+
+    document.getElementById("shareBtn").addEventListener("click", function () {
+      sentNonce = "";
+      requestBrowserLocation();
+    });
+    document.getElementById("skipBtn").addEventListener("click", function () {
+      sentNonce = "";
+      sendResult({ status: "denied", reason: "User chose to enter city/area manually." });
+    });
+
+    window.addEventListener("message", function (event) {
+      const data = event.data;
+      if (!data || data.type !== "streamlit:render") return;
+      const args = data.args || {};
+      currentNonce = String(args.request_id || "");
+      postToStreamlit("streamlit:setFrameHeight", { height: 68 });
+      if (args.auto_request && currentNonce && sentNonce !== currentNonce) {
+        requestBrowserLocation();
+      }
+    });
+
+    postToStreamlit("streamlit:componentReady", { apiVersion: 1 });
+    postToStreamlit("streamlit:setFrameHeight", { height: 68 });
+  </script>
+</body>
+</html>

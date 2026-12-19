@@ -152,3 +152,22 @@ def render_message_attachments(
                     st.caption(src["snippet"])
     elif web_notice:
         st.caption(f"Web research note: {web_notice}")
+
+    # 6. Verified Local Place Links (when available)
+    local_places = meta.get("local_places")
+    if isinstance(local_places, dict) and local_places.get("places"):
+        places_list = local_places["places"]
+        with st.expander(f"Verified Place Map & Official Links ({len(places_list)})"):
+            for pl in places_list:
+                name = pl.get("name") or "Place"
+                addr = pl.get("address") or "Address unverified"
+                maps_u = pl.get("maps_url") or ""
+                web_u = pl.get("website_url") or ""
+                links_md = []
+                if maps_u:
+                    links_md.append(f"[Google Maps]({maps_u})")
+                if web_u:
+                    links_md.append(f"[Website / Source]({web_u})")
+                link_str = " • ".join(links_md) if links_md else "No external link verified"
+                st.markdown(f"**{name}** — {link_str}")
+                st.caption(f"Address: {addr} | Opening Hours: {pl.get('opening_hours') or 'Unverified'}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 
 import streamlit as st
 
@@ -38,6 +39,7 @@ from ui.panels import (
     render_settings_panel,
 )
 from ui.sidebar import render_sidebar
+from ui.location_component import render_browser_location_requester
 from ui.styles import inject_aivora_styles, render_brand_header
 from ui.voice_component import render_voice_input_widget, speak_text_browser
 
@@ -190,6 +192,8 @@ def _execute_turn(
                         document_ids=selected_doc_ids,
                         use_web_research=use_web_research,
                         attached_image_id=attached_img_id,
+                        local_intent=route_info.get("local_intent"),
+                        browser_geo=st.session_state.get("browser_geo_state"),
                         result_out=result_out,
                     )
                     with stop_col1:
@@ -447,22 +451,84 @@ def _render_chat_workspace(current_user: dict, settings: dict) -> None:
                     st.session_state.pop("voice_draft", None)
                     st.rerun()
 
+    pending_geo = st.session_state.get("pending_geo_turn")
+    if isinstance(pending_geo, dict):
+        nonce = st.session_state.get("geo_request_nonce") or "geo1"
+        st.info(f"Checking browser location for: **{pending_geo.get('prompt', '')}** (allow location in browser popup, or click **Enter City Instead** / type your city below).")
+        geo_val = render_browser_location_requester(request_id=nonce, auto_request=True)
+        if isinstance(geo_val, dict) and geo_val.get("status"):
+            st.session_state["browser_geo_state"] = geo_val
+            st.session_state.pop("pending_geo_turn", None)
+            st.session_state.pop("geo_request_nonce", None)
+            _execute_turn(
+                user_id=user_id,
+                conversation_id=pending_geo.get("conversation_id"),
+                prompt=pending_geo["prompt"],
+                settings=settings,
+                selected_doc_ids=pending_geo.get("selected_doc_ids") or [],
+                coding_mode=bool(pending_geo.get("coding_mode")),
+                use_web_research=bool(pending_geo.get("use_web_research")),
+                image_gen_mode=bool(pending_geo.get("image_gen_mode")),
+                attached_image_state=pending_geo.get("attached_image_state"),
+            )
+            st.rerun()
+
     chat_input_text = st.chat_input(
-        "Message AIVORA... (ask a question, request a flowchart, image, or PDF/PPTX)",
+        "Message AIVORA... (ask a question, find places, request a flowchart, image, or PDF/PPTX)",
         key="aivora_chat_input",
     )
     prompt_to_send = pending_prompt or chat_input_text
     if prompt_to_send and prompt_to_send.strip():
+        cleaned_send = prompt_to_send.strip()
+        if isinstance(pending_geo, dict):
+            # User typed a manual city/follow-up instead of waiting on browser geolocation popup
+            st.session_state.pop("pending_geo_turn", None)
+            st.session_state.pop("geo_request_nonce", None)
+            st.session_state["browser_geo_state"] = {"status": "denied", "reason": "User entered location manually."}
+            cleaned_send = f"{pending_geo['prompt']} (Location: {cleaned_send})"
+
+        att_now = st.session_state.get("attached_image_state")
+        with SessionLocal() as db:
+            pre_route = classify_turn_route(
+                db,
+                user_id=user_id,
+                conversation_id=active_conv_id,
+                prompt=cleaned_send,
+                image_gen_mode=image_gen_mode,
+                has_attached_image=bool(att_now),
+                is_explicit_edit_ref=bool(att_now and att_now.get("is_edit_ref")),
+                has_selected_docs=len(selected_doc_ids) > 0,
+                coding_mode=coding_mode,
+            )
+        pre_local = pre_route.get("local_intent") or {}
+        if (
+            pre_route.get("route") == "local_places"
+            and pre_local.get("near_me")
+            and not pre_local.get("location")
+            and st.session_state.get("browser_geo_state") is None
+        ):
+            st.session_state["pending_geo_turn"] = {
+                "conversation_id": active_conv_id,
+                "prompt": cleaned_send,
+                "selected_doc_ids": list(selected_doc_ids),
+                "coding_mode": coding_mode,
+                "use_web_research": use_web,
+                "image_gen_mode": image_gen_mode,
+                "attached_image_state": att_now,
+            }
+            st.session_state["geo_request_nonce"] = uuid.uuid4().hex[:8]
+            st.rerun()
+
         _execute_turn(
             user_id=user_id,
             conversation_id=active_conv_id,
-            prompt=prompt_to_send.strip(),
+            prompt=cleaned_send,
             settings=settings,
             selected_doc_ids=selected_doc_ids,
             coding_mode=coding_mode,
             use_web_research=use_web,
             image_gen_mode=image_gen_mode,
-            attached_image_state=st.session_state.get("attached_image_state"),
+            attached_image_state=att_now,
         )
         st.rerun()
 

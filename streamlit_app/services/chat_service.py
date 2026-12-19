@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 from typing import Any, Generator, Optional
 
 from sqlalchemy.orm import Session
@@ -34,6 +35,11 @@ from app.services.memory_service import (
 )
 from app.services.web_research import run_web_research
 from core.async_bridge import iter_async_stream, run_async
+from services.local_places import (
+    build_local_places_system_prompt,
+    parse_local_place_intent,
+    search_live_local_places,
+)
 from services.multimodal_service import (
     get_user_image_base64,
     run_image_editing,
@@ -123,6 +129,123 @@ def resolve_latest_editable_image_id(
     return None
 
 
+def resolve_latest_local_place_context(
+    db: Session,
+    user_id: int,
+    conversation_id: Optional[int],
+) -> Optional[dict[str, Any]]:
+    if conversation_id is None:
+        return None
+    recent = (
+        db.query(Message)
+        .filter(
+            Message.conversation_id == conversation_id,
+            Message.user_id == user_id,
+            Message.role == "assistant",
+        )
+        .order_by(Message.id.desc())
+        .limit(10)
+        .all()
+    )
+    for msg in recent:
+        meta = msg.metadata_json if isinstance(msg.metadata_json, dict) else {}
+        lp = meta.get("local_places")
+        if isinstance(lp, dict) and (lp.get("category") or lp.get("places") or lp.get("awaiting_location")):
+            return dict(lp)
+    return None
+
+
+_NO_FILE_EXPORT_RE = re.compile(
+    r"\b(?:"
+    r"(?:do\s+not|don'?t|never|no|avoid|stop)\s+(?:generat(?:e|ing)|creat(?:e|ing)|mak(?:e|ing)|build(?:ing)?|export(?:ing)?|produc(?:e|ing))\s+(?:a\s+|an\s+|any\s+)?(?:pdf|pptx|ppt|power\s*point|presentation|slides?|file|document)s?"
+    r"|no\s+(?:pdf|pptx|ppt|power\s*point|presentation|file)(?:\s+needed|\s+please|\s+file)?"
+    r"|without\s+(?:generat(?:e|ing)|creat(?:e|ing)|mak(?:e|ing)|export(?:ing)?)\s+(?:a\s+|any\s+)?(?:pdf|pptx|ppt|presentation|file)"
+    r"|(?:answer|reply|respond|show|explain)\s+(?:only\s+)?in\s+(?:the\s+)?chat(?:\s+only)?"
+    r"|in\s+chat\s+only"
+    r"|not\s+(?:as\s+)?a\s+(?:pdf|pptx|ppt|presentation)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_EXPLICIT_FILE_EXPORT_RE = re.compile(
+    r"\b(?:"
+    r"(?:create|generate|make|build|prepare|export|compile|produce|give\s+me|write)\s+"
+    r"(?:(?:a|an|the|another|new|detailed|comprehensive)\s+)*"
+    r"(?:\d{1,2}\s*-?\s*(?:page|slide)s?\s+(?:of\s+|on\s+)?)?"
+    r"(?:pdf|pptx|ppt|power\s*point|presentation|slide\s*deck|study\s+guide)"
+    r"|(?:convert|turn|export)\s+.*?\s+(?:to|into)\s+(?:a\s+)?(?:pdf|pptx|ppt|power\s*point|presentation|study\s+guide)"
+    r"|downloadable\s+(?:pdf|pptx|ppt|presentation)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_DOCUMENT_QUESTION_CUES_RE = re.compile(
+    r"\b(?:"
+    r"what|why|how|which|where|who|when|whose"
+    r"|summarize|summarise|summary|key\s+points?|main\s+points?|highlights?"
+    r"|explain|describe|clarify|elaborate|interpret|compare|contrast"
+    r"|find|extract|list|quote|mention(?:ed)?|does\s+(?:this|the)\s+(?:pdf|pptx|ppt|doc|document|file)"
+    r"|according\s+to\s+(?:the\s+)?(?:uploaded\s+|attached\s+|selected\s+)?(?:pdf|pptx|ppt|doc|docx|txt|document|file|notes|slides)"
+    r"|(?:from|in)\s+(?:the\s+)?(?:uploaded|attached|selected)\s+(?:pdf|pptx|ppt|doc|docx|txt|document|file|notes|slides)"
+    r"|on\s+page\s+\d+"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PREVIOUS_OUTPUT_REVISION_CUE_RE = re.compile(
+    r"\b(?:"
+    r"(?:in|to|expand|increase|update|revise|modify|regenerate|rebuild)\s+(?:the\s+|it\s+|this\s+)?(?:pdf|pptx|ppt|presentation|slides?|generated\s+(?:document|file))"
+    r"|increase\s+(?:it|the\s+(?:pdf|pptx|ppt|presentation|slides?))?\s*(?:to\s+\d+|pages?|slides?)"
+    r"|\b\d{1,2}\s*-?\s*(?:pages?|slides?)\b"
+    r"|make\s+(?:it|the\s+(?:pdf|pptx|ppt|presentation))\s+(?:more\s+)?(?:detailed|comprehensive|longer|deeper|\d+\s*(?:pages?|slides?))"
+    r"|add\s+(?:real[-\s]+world\s+)?(?:examples?|more\s+(?:info|information|details?|content|sections?|chapters?|pages?|slides?)|diagrams?|tables?|exam\s+questions?|conclusion|references)\s+(?:to|in)\s+(?:the\s+)?(?:pdf|pptx|ppt|presentation|slides?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_document_intent_safely(
+    prompt: str,
+    *,
+    has_selected_docs: bool = False,
+    previous_doc: Optional[dict[str, Any]] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    Prevent normal RAG/document Q&A questions and explicit 'chat only / no PDF' requests
+    from triggering downloadable PDF/PPTX generation while preserving explicit file creation & revisions.
+    """
+    cleaned = (prompt or "").strip()
+    if not cleaned:
+        return None
+
+    # 1. Negative / chat-only overrides always keep response in chat
+    if _NO_FILE_EXPORT_RE.search(cleaned):
+        return None
+
+    explicit_export = bool(_EXPLICIT_FILE_EXPORT_RE.search(cleaned))
+
+    # 2. Normal document Q&A / RAG questions stay in chat unless explicitly asking to create/convert a file
+    if not explicit_export and (has_selected_docs or re.search(r"\b(?:uploaded|attached)\s+(?:pdf|pptx|ppt|doc|docx|txt|document|file|slides)\b", cleaned, re.I)):
+        # Allow explicit revision ONLY when a prior generated output exists AND user refers to revising that output file
+        if previous_doc and _PREVIOUS_OUTPUT_REVISION_CUE_RE.search(cleaned):
+            pass
+        elif _DOCUMENT_QUESTION_CUES_RE.search(cleaned) or cleaned.endswith("?"):
+            return None
+        elif has_selected_docs and not previous_doc:
+            return None
+
+    # 3. Protect normal chat questions even after a PDF/PPTX was generated earlier in the conversation
+    effective_prev = previous_doc
+    if previous_doc and not explicit_export and not _PREVIOUS_OUTPUT_REVISION_CUE_RE.search(cleaned):
+        effective_prev = None
+
+    return extract_document_generation_intent(
+        cleaned,
+        has_sources=has_selected_docs,
+        previous_doc=effective_prev,
+    )
+
+
 def classify_turn_route(
     db: Session,
     *,
@@ -139,9 +262,9 @@ def classify_turn_route(
     cleaned = (prompt or "").strip()
     latest_doc = resolve_latest_conversation_document(db, user_id, conversation_id)
     doc_intent = (
-        extract_document_generation_intent(
+        resolve_document_intent_safely(
             cleaned,
-            has_sources=has_selected_docs,
+            has_selected_docs=has_selected_docs,
             previous_doc=latest_doc,
         )
         if not coding_mode
@@ -161,12 +284,24 @@ def classify_turn_route(
     ):
         return {"route": "image_edit", "fallback_image_id": latest_hist_img}
 
+    if image_gen_mode and not coding_mode and not flowchart:
+        return {"route": "image_gen"}
+
+    latest_place_ctx = resolve_latest_local_place_context(db, user_id, conversation_id)
+    local_intent = (
+        parse_local_place_intent(cleaned, previous_context=latest_place_ctx)
+        if (not coding_mode and not flowchart and not has_attached_image and not has_selected_docs)
+        else None
+    )
+    if local_intent is not None:
+        return {"route": "local_places", "local_intent": local_intent}
+
     if (
         not coding_mode
         and not flowchart
         and not has_attached_image
         and not has_selected_docs
-        and (image_gen_mode or is_image_generation_request(cleaned, has_attached_image=False))
+        and is_image_generation_request(cleaned, has_attached_image=False)
     ):
         return {"route": "image_gen"}
 
@@ -556,9 +691,11 @@ def stream_gemini_reply(
     document_ids: Optional[list[int]] = None,
     use_web_research: bool = False,
     attached_image_id: Optional[int] = None,
+    local_intent: Optional[dict[str, Any]] = None,
+    browser_geo: Optional[dict[str, Any]] = None,
     result_out: Optional[dict[str, Any]] = None,
 ) -> Generator[str, None, None]:
-    """Stream tokens from GeminiProvider with RAG, Web Research, Mermaid flowcharts, and Vision."""
+    """Stream tokens from GeminiProvider with RAG, Web Research, Local Places, Mermaid flowcharts, and Vision."""
     conv = (
         db.query(Conversation)
         .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
@@ -596,7 +733,37 @@ def stream_gemini_reply(
 
     web_sources: list[dict] = []
     web_notice = ""
-    if use_web_research:
+    local_place_context: Optional[dict[str, Any]] = None
+
+    if isinstance(local_intent, dict) and local_intent.get("is_local_request"):
+        if local_intent.get("detail_only_followup") and local_intent.get("previous_places"):
+            place_research = {
+                "available": True,
+                "awaiting_location": False,
+                "location_label": local_intent.get("location") or "",
+                "category": local_intent.get("category") or "general_place",
+                "filters": local_intent.get("filters") or {},
+                "places": local_intent.get("previous_places") or [],
+                "web_sources": [],
+                "reason": "",
+            }
+        else:
+            place_research = run_async(
+                search_live_local_places(local_intent, browser_geo=browser_geo),
+                timeout=30.0,
+            )
+        web_sources = list(place_research.get("web_sources") or [])
+        if place_research.get("reason") and not web_sources:
+            web_notice = str(place_research["reason"])
+        local_place_context = {
+            "category": place_research.get("category"),
+            "location": place_research.get("location_label"),
+            "filters": place_research.get("filters") or {},
+            "awaiting_location": bool(place_research.get("awaiting_location")),
+            "places": (place_research.get("places") or [])[:8],
+            "web_sources": web_sources[:5],
+        }
+    elif use_web_research:
         try:
             research = run_async(run_web_research(prompt, max_results=3), timeout=20.0)
             if research.get("available") and not research.get("results"):
@@ -634,18 +801,29 @@ def stream_gemini_reply(
                     "Switch to a vision-capable Gemini model if image details cannot be read."
                 )
 
-    system_prompt = build_system_prompt(
-        language=language or "auto",
-        detected_lang=detected_lang,
-        response_style=effective_style,
-        coding_mode=coding_mode,
-        flowchart_mode=flowchart_mode,
-        memories=memories,
-        conversation_summary=conv.summary or "",
-        rag_chunks=rag_chunks or None,
-        web_sources=web_sources or None,
-        vision_warning=vision_warning,
-    )
+    if local_place_context is not None:
+        base_local_prompt = build_local_places_system_prompt(
+            research=place_research,
+            filters=local_place_context.get("filters") or {},
+            previous_places=local_intent.get("previous_places") if isinstance(local_intent, dict) else None,
+            detail_only_followup=bool(local_intent.get("detail_only_followup")) if isinstance(local_intent, dict) else False,
+        )
+        mem_notes = "\n".join(f"- {m.get('content', '')}" for m in (memories or [])[:5] if m.get("content"))
+        lang_hint = f"\nRespond in language: {language}" if language and language != "auto" else ""
+        system_prompt = base_local_prompt + (f"\n\nUser Preferences/Memories:\n{mem_notes}" if mem_notes else "") + lang_hint
+    else:
+        system_prompt = build_system_prompt(
+            language=language or "auto",
+            detected_lang=detected_lang,
+            response_style=effective_style,
+            coding_mode=coding_mode,
+            flowchart_mode=flowchart_mode,
+            memories=memories,
+            conversation_summary=conv.summary or "",
+            rag_chunks=rag_chunks or None,
+            web_sources=web_sources or None,
+            vision_warning=vision_warning,
+        )
 
     prior_rows = (
         db.query(Message)
@@ -708,6 +886,7 @@ def stream_gemini_reply(
                     "citations": citations,
                     "web_sources": web_sources,
                     "web_notice": web_notice,
+                    **({"local_places": local_place_context} if local_place_context is not None else {}),
                 },
             )
             db.add(asst_msg)
@@ -724,6 +903,7 @@ def stream_gemini_reply(
                         "fallback_used": fallback_used,
                         "citations": citations,
                         "web_sources": web_sources,
+                        **({"local_places": local_place_context} if local_place_context is not None else {}),
                     }
                 )
         elif full_text and not completed:
@@ -739,6 +919,7 @@ def stream_gemini_reply(
                     "stopped": True,
                     "citations": citations,
                     "web_sources": web_sources,
+                    **({"local_places": local_place_context} if local_place_context is not None else {}),
                     **({"error_note": stream_error} if stream_error else {}),
                 },
             )

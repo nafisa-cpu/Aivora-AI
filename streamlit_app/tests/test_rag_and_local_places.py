@@ -579,3 +579,158 @@ def test_local_places_after_pptx_rag_never_inherits_document_citations_and_rende
         },
     )
     assert any(e.startswith("Document Citations") for e in expanders_seen)
+
+
+def test_local_places_resilient_fallbacks_ddg_empty_timeout_ratelimit_and_multi_sentence_location(
+    tmp_path: Path, monkeypatch
+):
+    _setup_test_env(tmp_path)
+
+    # 1. Exact failing prompt must parse city cleanly without trailing sentence instructions
+    q_exact = "Recommend 5 vegetarian cafes in Bengaluru. Show their names, available ratings, prices, source links and Google Maps links."
+    it_exact = parse_local_place_intent(q_exact)
+    assert it_exact is not None
+    assert it_exact["location"] == "Bengaluru"
+    assert it_exact["category"] == "cafe"
+    assert it_exact["filters"]["vegetarian"] is True
+
+    # 2. Primary DuckDuckGo fails (rate limit / timeout) + Lite empty -> Nominatim & Overpass MUST still execute and return real places!
+    async def ddg_timeout_or_empty(query, max_results=5):
+        return {
+            "available": False,
+            "provider": "duckduckgo",
+            "reason": "Live web search is currently unreachable (ReadTimeout).",
+            "results": [],
+        }
+
+    async def ddg_lite_rate_limited(query, max_results=5):
+        return {
+            "available": False,
+            "provider": "duckduckgo_lite",
+            "reason": "DuckDuckGo rate-limited (429).",
+            "results": [],
+        }
+
+    def osm_only_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "nominatim.openstreetmap.org/search" in u:
+            if request.url.params.get("q") == "Bengaluru":
+                return httpx.Response(
+                    200,
+                    json=[{"lat": "12.9767", "lon": "77.5900", "boundingbox": ["12.83", "13.14", "77.45", "77.78"]}],
+                )
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "name": "Gokul Vegetarian",
+                        "display_name": "Gokul Vegetarian, Residency Road, Bengaluru",
+                        "lat": "12.9710",
+                        "lon": "77.6001",
+                        "osm_type": "node",
+                        "osm_id": 1001,
+                        "namedetails": {"name": "Gokul Vegetarian"},
+                        "extratags": {"diet:vegetarian": "yes", "opening_hours": "11:00-22:30"},
+                    }
+                ],
+            )
+        if "overpass-api.de" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 2002,
+                            "lat": 12.9721,
+                            "lon": 77.6012,
+                            "tags": {
+                                "name": "Old Madras Baking Company",
+                                "amenity": "cafe",
+                                "addr:street": "Saint Mark's Road",
+                                "opening_hours": "08:00-23:00",
+                                "website": "https://ombc.example.in",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    real_async_client = httpx.AsyncClient
+    orig_ddg_lite = lp_mod._search_duckduckgo_lite
+    monkeypatch.setattr(lp_mod, "run_web_research", ddg_timeout_or_empty)
+    monkeypatch.setattr(lp_mod, "_search_duckduckgo_lite", ddg_lite_rate_limited)
+    monkeypatch.setattr(
+        lp_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(transport=httpx.MockTransport(osm_only_handler)),
+    )
+
+    osm_fallback_res = run_async(search_live_local_places(it_exact))
+    assert osm_fallback_res["available"] is True
+    assert len(osm_fallback_res["places"]) == 2
+    names = [p["name"] for p in osm_fallback_res["places"]]
+    assert "Gokul Vegetarian" in names and "Old Madras Baking Company" in names
+    # Verified hours kept, missing ratings/prices strictly marked Not verified / Unavailable
+    ombc = next(p for p in osm_fallback_res["places"] if p["name"] == "Old Madras Baking Company")
+    assert ombc["opening_hours"] == "08:00-23:00"
+    assert ombc["rating"] == "Not verified"
+    assert ombc["price"] == "Unavailable"
+    assert "Old+Madras+Baking+Company" in ombc["maps_url"]
+    assert ombc["website_url"] == "https://ombc.example.in"
+    gokul = next(p for p in osm_fallback_res["places"] if p["name"] == "Gokul Vegetarian")
+    assert gokul["source_url"] == "https://www.openstreetmap.org/node/1001"
+    # Generic error prompt must NOT be triggered when usable OSM places exist
+    prompt_fb = build_local_places_system_prompt(research=osm_fallback_res, filters=it_exact["filters"])
+    assert "did not return verified results" not in prompt_fb
+    assert "Gokul Vegetarian" in prompt_fb and "Old Madras Baking Company" in prompt_fb
+
+    # 3. DuckDuckGo primary returns empty list -> DuckDuckGo Lite + Schema.org JSON-LD + OSM combine cleanly
+    async def ddg_empty(query, max_results=5):
+        return {"available": True, "provider": "duckduckgo", "reason": "", "results": []}
+
+    lite_html = """
+    <html><body><table>
+      <tr><td><a class="result-link" href="https://vegplaces.example.org/blr">Best Veg Cafes BLR</a></td></tr>
+      <tr><td class="result-snippet">Curated list of vegetarian cafes in Bengaluru.</td></tr>
+    </table></body></html>
+    """
+    jsonld_page = """
+    <html><head><script type="application/ld+json">
+    {"@type": "CafeOrCoffeeShop", "name": "Carrots Restaurant", "address": "Koramangala, Bengaluru", "aggregateRating": {"ratingValue": "4.5", "reviewCount": "890"}, "priceRange": "$$"}
+    </script></head><body>Carrots</body></html>
+    """
+
+    def multi_provider_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if "lite.duckduckgo.com" in u:
+            return httpx.Response(200, text=lite_html)
+        if "vegplaces.example.org" in u:
+            return httpx.Response(200, text=jsonld_page, headers={"content-type": "text/html"})
+        return osm_only_handler(request)
+
+    async def fake_fetch_excerpt(url: str) -> str:
+        return "Carrots Restaurant serves vegan and vegetarian dishes in Koramangala."
+
+    async def fake_fetch_jsonld(url: str, default_location: str = ""):
+        return lp_mod._extract_jsonld_places_from_html(jsonld_page, url, default_location=default_location)
+
+    monkeypatch.setattr(lp_mod, "run_web_research", ddg_empty)
+    monkeypatch.setattr(lp_mod, "_search_duckduckgo_lite", orig_ddg_lite)
+    monkeypatch.setattr(lp_mod, "fetch_webpage_excerpt", fake_fetch_excerpt)
+    monkeypatch.setattr(lp_mod, "_fetch_jsonld_from_url", fake_fetch_jsonld)
+    monkeypatch.setattr(
+        lp_mod.httpx,
+        "AsyncClient",
+        lambda *a, **kw: real_async_client(transport=httpx.MockTransport(multi_provider_handler)),
+    )
+
+    combined_res = run_async(search_live_local_places(parse_local_place_intent("vegetarian cafes in Bengaluru")))
+    assert combined_res["available"] is True
+    assert len(combined_res["web_sources"]) == 1
+    assert combined_res["web_sources"][0]["url"] == "https://vegplaces.example.org/blr"
+    combined_names = [p["name"] for p in combined_res["places"]]
+    assert "Carrots Restaurant" in combined_names
+    assert "Gokul Vegetarian" in combined_names
+    assert "Old Madras Baking Company" in combined_names

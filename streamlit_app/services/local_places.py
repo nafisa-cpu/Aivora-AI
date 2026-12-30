@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from typing import Any, Optional
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 from bs4 import BeautifulSoup
 import httpx
@@ -16,6 +17,7 @@ from app.services.web_research import _is_safe_public_url, fetch_webpage_excerpt
 logger = logging.getLogger("aivora.streamlit.local_places")
 
 _USER_AGENT = "Mozilla/5.0 (compatible; AIVORA/1.0; +https://github.com/nafisa-cpu/Aivora-AI)"
+_BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 
 _CATEGORY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -148,24 +150,36 @@ def _extract_explicit_location(prompt: str) -> str:
     if not cleaned:
         return ""
 
-    # Patterns such as "in Indiranagar, Bengaluru", "around Times Square", "near MG Road"
-    loc_matches = re.findall(
-        r"\b(?:in|around|at|near)\s+([A-Za-z][A-Za-z0-9\s,.'-]{1,60})",
-        cleaned,
+    # Preserve road/honorific periods temporarily so sentence splitting stops at real sentence boundaries
+    sentinel = "\x00"
+    protected = re.sub(r"\b(St|Mt|Dr|Mr|Mrs|Ms|Rd|Ave)\.\s+", rf"\1{sentinel} ", cleaned, flags=re.IGNORECASE)
+
+    # Stop matches cleanly at sentence boundaries (. ; ? ! \n —) or trailing instructions
+    clauses = re.split(r"(?:\.(?:\s+|$)|[;?!\n—]+)", protected)
+    directive_tail_re = re.compile(
+        r"\s+\b(?:show|list|include|display|give|provide|tell|return|find|with|and\s+show|and\s+include|available\s+ratings?|source\s+links?|google\s+maps)\b.*$",
         re.IGNORECASE,
     )
-    for raw_loc in reversed(loc_matches):
-        cand = _TRAILING_STOP_PHRASES_RE.sub("", raw_loc).strip(" ,.?!;:")
-        low = cand.lower()
-        if not cand or low in ("me", "here", "my location", "current location"):
-            continue
-        first_word = low.split()[0]
-        if first_word in _FILTER_WORDS:
-            continue
-        # Remove leading articles
-        cand = re.sub(r"^(?:the)\s+", "", cand, flags=re.IGNORECASE).strip()
-        if cand and len(cand) >= 2:
-            return cand[:80]
+
+    for clause in reversed(clauses):
+        loc_matches = re.findall(
+            r"\b(?:in|around|at|near)\s+([A-Za-z][A-Za-z0-9\s,'" + sentinel + r"-]{1,60})",
+            clause,
+            re.IGNORECASE,
+        )
+        for raw_loc in reversed(loc_matches):
+            restored = raw_loc.replace(sentinel, ".")
+            cand = _TRAILING_STOP_PHRASES_RE.sub("", restored)
+            cand = directive_tail_re.sub("", cand).strip(" ,.?!;:")
+            low = cand.lower()
+            if not cand or low in ("me", "here", "my location", "current location"):
+                continue
+            first_word = low.split()[0]
+            if first_word in _FILTER_WORDS:
+                continue
+            cand = re.sub(r"^(?:the)\s+", "", cand, flags=re.IGNORECASE).strip()
+            if cand and len(cand) >= 2:
+                return cand[:80]
     return ""
 
 
@@ -314,6 +328,232 @@ async def reverse_geocode_coordinates(lat: float, lon: float) -> str:
         return ""
 
 
+def _unwrap_ddg_href(href: str) -> str:
+    if "duckduckgo.com/l/?" in href or href.startswith("//duckduckgo.com/l/?"):
+        parsed = urlparse("https:" + href if href.startswith("//") else href)
+        qs = parse_qs(parsed.query)
+        if "uddg" in qs and qs["uddg"]:
+            return unquote(qs["uddg"][0])
+    return href
+
+
+async def _search_duckduckgo_lite(query: str, max_results: int = 5) -> dict[str, Any]:
+    """Secondary free DuckDuckGo Lite HTML parser when primary DuckDuckGo HTML endpoint fails or returns empty."""
+    try:
+        async with httpx.AsyncClient(
+            timeout=10.0,
+            follow_redirects=True,
+            headers={"User-Agent": _BROWSER_USER_AGENT},
+        ) as client:
+            resp = await client.get("https://lite.duckduckgo.com/lite/", params={"q": query})
+            if resp.status_code in (202, 403, 429):
+                return {"available": False, "provider": "duckduckgo_lite", "reason": f"DuckDuckGo rate-limited ({resp.status_code}).", "results": []}
+            resp.raise_for_status()
+            html = resp.text
+    except Exception as exc:
+        return {
+            "available": False,
+            "provider": "duckduckgo_lite",
+            "reason": f"DuckDuckGo Lite unreachable ({type(exc).__name__}).",
+            "results": [],
+        }
+
+    soup = BeautifulSoup(html, "html.parser")
+    raw_items: list[tuple[str, str, str]] = []
+    seen_urls: set[str] = set()
+    for link in soup.select("a.result-link"):
+        raw_href = str(link.get("href") or "")
+        url = _sanitize_http_url(_unwrap_ddg_href(raw_href))
+        if not url or "duckduckgo.com/y.js" in url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        title = link.get_text(" ", strip=True) or url
+        snippet = ""
+        tr = link.find_parent("tr")
+        if tr is not None:
+            next_tr = tr.find_next_sibling("tr")
+            if next_tr is not None:
+                snip_el = next_tr.select_one(".result-snippet")
+                if snip_el is not None:
+                    snippet = snip_el.get_text(" ", strip=True)
+        raw_items.append((title, url, snippet))
+        if len(raw_items) >= max_results:
+            break
+
+    async def _get_exc(u: str) -> str:
+        try:
+            return await asyncio.wait_for(fetch_webpage_excerpt(u), timeout=4.5)
+        except Exception:
+            return ""
+
+    excerpts = await asyncio.gather(*[_get_exc(u) for _, u, _ in raw_items[:3]], return_exceptions=True)
+    results: list[dict[str, Any]] = []
+    for idx, (title, url, snippet) in enumerate(raw_items):
+        exc = excerpts[idx] if idx < len(excerpts) and isinstance(excerpts[idx], str) else ""
+        results.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "excerpt": exc or snippet,
+            }
+        )
+    return {
+        "available": True,
+        "provider": "duckduckgo_lite",
+        "reason": "",
+        "results": results,
+    }
+
+
+def _overpass_tag_filters(category: str, filters: dict[str, Any]) -> tuple[str, str]:
+    cat_map = {
+        "restaurant": ('"amenity"="restaurant"', '"amenity"="fast_food"'),
+        "cafe": ('"amenity"="cafe"', '"shop"="bakery"'),
+        "tourist_attraction": ('"tourism"="attraction"', '"tourism"="museum"'),
+        "shopping": ('"shop"="mall"', '"amenity"="marketplace"'),
+        "park": ('"leisure"="park"', '"leisure"="garden"'),
+        "general_place": ('"amenity"="cafe"', '"amenity"="restaurant"'),
+    }
+    primary_tag, secondary_tag = cat_map.get(category, ('"amenity"="cafe"', '"amenity"="restaurant"'))
+    if filters.get("vegetarian") and category == "cafe":
+        return f"[{primary_tag}]", '["amenity"="restaurant"]["diet:vegetarian"="yes"]'
+    return f"[{primary_tag}]", f"[{secondary_tag}]"
+
+
+async def _resolve_city_center(
+    client: httpx.AsyncClient,
+    location: str,
+) -> tuple[Optional[float], Optional[float], Optional[tuple[float, float, float, float]]]:
+    if not location:
+        return None, None, None
+    try:
+        resp = await client.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": location, "format": "jsonv2", "limit": 1},
+        )
+        if resp.status_code != 200:
+            return None, None, None
+        rows = resp.json()
+        if not isinstance(rows, list) or not rows:
+            return None, None, None
+        first = rows[0]
+        c_lat = float(first["lat"])
+        c_lon = float(first["lon"])
+        bb_raw = first.get("boundingbox")
+        bbox = None
+        if isinstance(bb_raw, list) and len(bb_raw) == 4:
+            # Focused ~3.5 km center box so Overpass returns POIs cleanly under 3 seconds
+            s, n, w, e = float(bb_raw[0]), float(bb_raw[1]), float(bb_raw[2]), float(bb_raw[3])
+            bbox = (max(s, c_lat - 0.032), min(n, c_lat + 0.032), max(w, c_lon - 0.032), min(e, c_lon + 0.032))
+        return c_lat, c_lon, bbox
+    except Exception:
+        return None, None, None
+
+
+async def _search_overpass_pois(
+    client: httpx.AsyncClient,
+    category: str,
+    location: str,
+    filters: dict[str, Any],
+    bbox: tuple[float, float, float, float],
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    s, n, w, e = bbox
+    clause1, clause2 = _overpass_tag_filters(category, filters)
+    bbox_str = f"({s:.5f},{w:.5f},{n:.5f},{e:.5f})"
+    ql = (
+        f"[out:json][timeout:6];"
+        f"(node{clause1}{bbox_str};way{clause1}{bbox_str};node{clause2}{bbox_str};);"
+        f"out center tags {max(limit * 3, 20)};"
+    )
+    try:
+        resp = await client.post("https://overpass-api.de/api/interpreter", data={"data": ql}, timeout=8.0)
+        if resp.status_code != 200:
+            return []
+        elements = resp.json().get("elements") or []
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    want_veg = bool(filters.get("vegetarian"))
+
+    # Prioritize explicit diet:vegetarian / study-wifi / address completeness first
+    def _rank_elem(el: dict[str, Any]) -> tuple[int, int]:
+        tags = el.get("tags") or {}
+        veg_score = 1 if (want_veg and str(tags.get("diet:vegetarian") or "").lower() in ("yes", "only")) else 0
+        richness = sum(
+            1
+            for k in ("addr:street", "addr:full", "opening_hours", "website", "contact:website", "cuisine")
+            if tags.get(k)
+        )
+        return (veg_score, richness)
+
+    sorted_elems = sorted(
+        [e for e in elements if isinstance(e, dict) and (e.get("tags") or {}).get("name")],
+        key=_rank_elem,
+        reverse=True,
+    )
+
+    for el in sorted_elems:
+        tags = el.get("tags") or {}
+        name = str(tags.get("name") or "").strip()
+        if not name or name.lower() in seen:
+            continue
+        seen.add(name.lower())
+
+        center = el.get("center") if isinstance(el.get("center"), dict) else {}
+        p_lat = el.get("lat") if el.get("lat") is not None else center.get("lat")
+        p_lon = el.get("lon") if el.get("lon") is not None else center.get("lon")
+        try:
+            f_lat = float(p_lat) if p_lat is not None else None
+            f_lon = float(p_lon) if p_lon is not None else None
+        except Exception:
+            f_lat, f_lon = None, None
+
+        addr_parts = [
+            tags.get("addr:full"),
+            tags.get("addr:housenumber"),
+            tags.get("addr:street"),
+            tags.get("addr:suburb") or tags.get("addr:neighbourhood"),
+            tags.get("addr:city") or location,
+        ]
+        if tags.get("addr:full"):
+            address = str(tags["addr:full"]).strip()
+        else:
+            address = ", ".join(str(x).strip() for x in addr_parts[1:] if x)
+
+        website = _sanitize_http_url(str(tags.get("website") or tags.get("contact:website") or ""))
+        opening_hours = str(tags.get("opening_hours") or "").strip()
+        maps_url = _build_google_maps_link(name, address or location, f_lat, f_lon)
+        osm_type = el.get("type") if el.get("type") in ("node", "way", "relation") else "node"
+        osm_url = f"https://www.openstreetmap.org/{osm_type}/{el['id']}" if el.get("id") else maps_url
+
+        out.append(
+            {
+                "name": name,
+                "address": address or "Unavailable",
+                "rating": "Not verified",
+                "review_count": "Not verified",
+                "price": "Unavailable",
+                "opening_hours": opening_hours or "Not verified",
+                "maps_url": maps_url,
+                "website_url": website,
+                "source_url": website or osm_url,
+                "source_type": "OpenStreetMap Overpass",
+                "extra_tags": {
+                    k: v
+                    for k, v in tags.items()
+                    if k in ("cuisine", "diet:vegetarian", "internet_access", "outdoor_seating") and v
+                },
+            }
+        )
+        if len(out) >= limit:
+            break
+    return out
+
+
 async def search_nominatim_places(
     category: str,
     location: str,
@@ -321,9 +561,9 @@ async def search_nominatim_places(
     filters: Optional[dict[str, Any]] = None,
     lat: Optional[float] = None,
     lon: Optional[float] = None,
-    limit: int = 5,
+    limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Fetch verified real geographic POIs from OpenStreetMap Nominatim (never fabricates fields)."""
+    """Fetch verified real geographic POIs from OpenStreetMap Nominatim + Overpass (never fabricates fields)."""
     cat_word = {
         "restaurant": "restaurant",
         "cafe": "cafe",
@@ -333,38 +573,71 @@ async def search_nominatim_places(
         "general_place": "restaurant",
     }.get(category, "place")
     filters = filters or {}
-    q_parts = [cat_word]
-    if location:
-        q_parts.append(location)
 
-    params: dict[str, Any] = {
-        "q": " ".join(q_parts),
-        "format": "jsonv2",
-        "addressdetails": 1,
-        "extratags": 1,
-        "namedetails": 1,
-        "limit": limit,
-    }
-    if lat is not None and lon is not None:
-        delta = 0.045  # ~5 km bounding box around live user coordinates
-        params["viewbox"] = f"{lon - delta:.5f},{lat + delta:.5f},{lon + delta:.5f},{lat - delta:.5f}"
-        params["bounded"] = 1
+    queries: list[str] = []
+    if filters.get("vegetarian"):
+        queries.append(f"vegetarian {cat_word} {location}".strip())
+    queries.append(f"{cat_word} {location}".strip())
+
+    raw_rows: list[dict[str, Any]] = []
+    overpass_places: list[dict[str, Any]] = []
 
     try:
-        async with httpx.AsyncClient(timeout=8.0, headers={"User-Agent": _USER_AGENT}) as client:
-            resp = await client.get("https://nominatim.openstreetmap.org/search", params=params)
-            if resp.status_code != 200:
-                return []
-            rows = resp.json()
-    except Exception:
-        return []
+        async with httpx.AsyncClient(timeout=12.0, headers={"User-Agent": _USER_AGENT}) as client:
+            bbox: Optional[tuple[float, float, float, float]] = None
+            if lat is not None and lon is not None:
+                bbox = (lat - 0.045, lat + 0.045, lon - 0.045, lon + 0.045)
+            elif location:
+                _c_lat, _c_lon, resolved_bbox = await _resolve_city_center(client, location)
+                bbox = resolved_bbox
 
-    if not isinstance(rows, list):
+            async def _nom_query(q_str: str) -> list[dict[str, Any]]:
+                params: dict[str, Any] = {
+                    "q": q_str,
+                    "format": "jsonv2",
+                    "addressdetails": 1,
+                    "extratags": 1,
+                    "namedetails": 1,
+                    "limit": limit,
+                }
+                if lat is not None and lon is not None:
+                    delta = 0.045
+                    params["viewbox"] = f"{lon - delta:.5f},{lat + delta:.5f},{lon + delta:.5f},{lat - delta:.5f}"
+                    params["bounded"] = 1
+                try:
+                    resp = await client.get("https://nominatim.openstreetmap.org/search", params=params, timeout=8.0)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        return data if isinstance(data, list) else []
+                except Exception:
+                    pass
+                return []
+
+            # Run Overpass (different host) concurrently with at most one focused Nominatim POI query
+            # so we do not trigger Nominatim's 1 req/sec concurrent rate limit.
+            nom_task = _nom_query(queries[0]) if queries else asyncio.sleep(0, result=[])
+            op_task = (
+                _search_overpass_pois(client, category, location, filters, bbox, limit=limit)
+                if bbox is not None
+                else asyncio.sleep(0, result=[])
+            )
+            nom_res, op_res = await asyncio.gather(nom_task, op_task, return_exceptions=True)
+            if isinstance(nom_res, list):
+                raw_rows.extend(nom_res)
+            if isinstance(op_res, list):
+                overpass_places = op_res
+
+            # If fewer than 3 POIs found and we had a second less-restricted Nominatim query, try it gently
+            if (len(raw_rows) + len(overpass_places)) < 3 and len(queries) > 1:
+                await asyncio.sleep(0.4)
+                extra_nom = await _nom_query(queries[1])
+                raw_rows.extend(extra_nom)
+    except Exception:
         return []
 
     places: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for item in rows:
+    for item in raw_rows:
         if not isinstance(item, dict):
             continue
         nd = item.get("namedetails") if isinstance(item.get("namedetails"), dict) else {}
@@ -412,7 +685,17 @@ async def search_nominatim_places(
                 },
             }
         )
-    return places
+
+    for op in overpass_places:
+        nm = str(op.get("name") or "").strip()
+        if not nm or nm.lower() in seen:
+            continue
+        seen.add(nm.lower())
+        places.append(op)
+        if len(places) >= limit:
+            break
+
+    return places[:limit]
 
 
 def _extract_jsonld_places_from_html(
@@ -525,25 +808,27 @@ async def _fetch_jsonld_from_url(url: str, default_location: str = "") -> list[d
 
 
 def _build_search_query(intent: dict[str, Any], location_label: str, *, concise: bool = False) -> str:
-    cat_terms = {
-        "restaurant": "best restaurants",
-        "cafe": "best cafes",
-        "tourist_attraction": "top tourist attractions",
-        "shopping": "best shopping malls markets",
-        "park": "best parks gardens",
-        "general_place": "best places to visit",
+    cat_words = {
+        "restaurant": "restaurants",
+        "cafe": "cafes",
+        "tourist_attraction": "tourist attractions",
+        "shopping": "shopping malls markets",
+        "park": "parks gardens",
+        "general_place": "places to visit",
     }
-    parts = [cat_terms.get(intent.get("category") or "general_place", "best places")]
+    adj: list[str] = ["best"]
     filters = intent.get("filters") or {}
     if not concise:
         if filters.get("vegetarian"):
-            parts.append("vegetarian")
+            adj.append("vegetarian")
         if filters.get("study_cafe"):
-            parts.append("study wifi")
+            adj.append("study wifi")
         if filters.get("family_friendly"):
-            parts.append("family friendly")
+            adj.append("family friendly")
         if filters.get("budget"):
-            parts.append(str(filters["budget"]))
+            adj.append(str(filters["budget"]))
+    cat_phrase = cat_words.get(intent.get("category") or "general_place", "places")
+    parts = [*adj, cat_phrase]
     if location_label:
         parts.append(f"in {location_label}")
     return " ".join(parts)
@@ -625,13 +910,54 @@ async def search_live_local_places(
             "reason": "Please specify a city, neighborhood, or area (or share browser location) so I can find real places.",
         }
 
-    search_query = _build_search_query(intent, location_label, concise=False)
-    web_res = await run_web_research(search_query, max_results=5)
-    if web_res.get("available") and not web_res.get("results"):
-        fallback_q = _build_search_query(intent, location_label, concise=True)
-        if fallback_q != search_query:
-            search_query = fallback_q
-            web_res = await run_web_research(search_query, max_results=5)
+    async def _run_web_pipeline() -> tuple[str, dict[str, Any]]:
+        q_main = _build_search_query(intent, location_label, concise=False)
+        try:
+            wres = await asyncio.wait_for(run_web_research(q_main, max_results=5), timeout=14.0)
+        except Exception as exc:
+            wres = {"available": False, "provider": "duckduckgo", "reason": f"Web search timeout ({type(exc).__name__}).", "results": []}
+
+        if not wres.get("results"):
+            q_short = _build_search_query(intent, location_label, concise=True)
+            if q_short != q_main:
+                q_main = q_short
+                try:
+                    sec = await asyncio.wait_for(run_web_research(q_main, max_results=5), timeout=10.0)
+                    if sec.get("results") or sec.get("available"):
+                        wres = sec
+                except Exception:
+                    pass
+
+        if not wres.get("results"):
+            lite_res = await _search_duckduckgo_lite(q_main, max_results=5)
+            if lite_res.get("results"):
+                wres = lite_res
+            elif not wres.get("available") and lite_res.get("reason") and not wres.get("reason"):
+                wres["reason"] = lite_res["reason"]
+        return q_main, wres
+
+    # Execute Web Search pipeline and OpenStreetMap Nominatim+Overpass concurrently
+    web_pipe_res, osm_res = await asyncio.gather(
+        _run_web_pipeline(),
+        search_nominatim_places(
+            category,
+            location_label,
+            filters=filters,
+            lat=lat,
+            lon=lon,
+            limit=8,
+        ),
+        return_exceptions=True,
+    )
+
+    if isinstance(web_pipe_res, tuple):
+        search_query, web_res = web_pipe_res
+    else:
+        search_query = _build_search_query(intent, location_label, concise=False)
+        web_res = {"available": False, "reason": "Live web search failed.", "results": []}
+
+    osm_places: list[dict[str, Any]] = osm_res if isinstance(osm_res, list) else []
+
     web_available = bool(web_res.get("available"))
     web_sources = []
     for raw_src in list(web_res.get("results") or []):
@@ -642,37 +968,31 @@ async def search_live_local_places(
         item["url"] = safe_u
         web_sources.append(item)
 
-    extracted_places: list[dict[str, Any]] = []
-    # 1. Structured JSON-LD extraction from top safe retrieved pages
-    for src in web_sources[:3]:
+    async def _enrich_web_src(src: dict[str, Any]) -> list[dict[str, Any]]:
         src_url = str(src.get("url") or "").strip()
         if not src_url:
-            continue
-        jsonld_items = await _fetch_jsonld_from_url(src_url, default_location=location_label)
-        if not jsonld_items and src_url:
-            # Compatibility with helpers mocked with single positional argument
-            try:
-                jsonld_items = await _fetch_jsonld_from_url(src_url)  # type: ignore[misc]
-            except TypeError:
-                pass
-        extracted_places.extend(jsonld_items)
-        # Ensure we also grab rich webpage excerpt if not already populated
+            return []
+        try:
+            items = await asyncio.wait_for(_fetch_jsonld_from_url(src_url, default_location=location_label), timeout=5.0)
+        except TypeError:
+            items = await asyncio.wait_for(_fetch_jsonld_from_url(src_url), timeout=5.0)  # type: ignore[misc]
+        except Exception:
+            items = []
         if not src.get("excerpt"):
-            exc = await fetch_webpage_excerpt(src_url)
-            if exc:
-                src["excerpt"] = exc
+            try:
+                exc = await asyncio.wait_for(fetch_webpage_excerpt(src_url), timeout=4.5)
+                if exc:
+                    src["excerpt"] = exc
+            except Exception:
+                pass
+        return items
 
-    # 2. Verified OSM Nominatim POI fallback/enrichment when web search is available
-    osm_places: list[dict[str, Any]] = []
-    if web_available:
-        osm_places = await search_nominatim_places(
-            category,
-            location_label,
-            filters=filters,
-            lat=lat,
-            lon=lon,
-            limit=5,
-        )
+    enrich_tasks = [_enrich_web_src(src) for src in web_sources[:3]]
+    gathered_jsonld = await asyncio.gather(*enrich_tasks, return_exceptions=True) if enrich_tasks else []
+    extracted_places: list[dict[str, Any]] = []
+    for extra in gathered_jsonld:
+        if isinstance(extra, list):
+            extracted_places.extend(extra)
 
     merged_places: list[dict[str, Any]] = []
     seen_names: set[str] = set()
@@ -686,14 +1006,17 @@ async def search_live_local_places(
             break
 
     has_any_evidence = bool(merged_places or web_sources)
+    overall_available = web_available or bool(merged_places)
     reason = ""
-    if not web_available:
-        reason = web_res.get("reason") or "Live web search is unavailable right now."
+    if not overall_available:
+        reason = web_res.get("reason") or "Live web and map providers are currently unreachable."
     elif not has_any_evidence:
         reason = f"No verified live results found for {category.replace('_', ' ')} in {location_label}."
+    elif not web_available and merged_places:
+        reason = "Live web article search was unavailable or rate-limited; showing verified OpenStreetMap places."
 
     return {
-        "available": web_available,
+        "available": overall_available,
         "awaiting_location": False,
         "location_label": location_label,
         "category": category,

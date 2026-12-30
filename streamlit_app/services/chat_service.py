@@ -757,7 +757,7 @@ def stream_gemini_reply(
         else:
             place_research = run_async(
                 search_live_local_places(local_intent, browser_geo=browser_geo),
-                timeout=30.0,
+                timeout=45.0,
             )
         web_sources = list(place_research.get("web_sources") or [])
         if place_research.get("reason") and not web_sources:

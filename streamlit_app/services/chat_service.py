@@ -290,7 +290,7 @@ def classify_turn_route(
     latest_place_ctx = resolve_latest_local_place_context(db, user_id, conversation_id)
     local_intent = (
         parse_local_place_intent(cleaned, previous_context=latest_place_ctx)
-        if (not coding_mode and not flowchart and not has_attached_image and not has_selected_docs)
+        if (not coding_mode and not flowchart and not has_attached_image)
         else None
     )
     if local_intent is not None:
@@ -714,28 +714,35 @@ def stream_gemini_reply(
         else (response_style or "balanced")
     )
 
-    rag_chunks = retrieve_relevant_chunks(
-        db,
-        user_id,
-        prompt,
-        document_ids or [],
-        top_k=5,
-    )
-    citations = [
-        {
-            "document_id": c["document_id"],
-            "filename": c["filename"],
-            "page_number": c["page_number"],
-            "excerpt": c["content"][:220],
-        }
-        for c in rag_chunks
-    ]
+    is_local_turn = isinstance(local_intent, dict) and bool(local_intent.get("is_local_request"))
+
+    # Local-place queries must never retrieve or inherit RAG citations from uploaded documents
+    if is_local_turn:
+        rag_chunks = []
+        citations = []
+    else:
+        rag_chunks = retrieve_relevant_chunks(
+            db,
+            user_id,
+            prompt,
+            document_ids or [],
+            top_k=5,
+        )
+        citations = [
+            {
+                "document_id": c["document_id"],
+                "filename": c["filename"],
+                "page_number": c["page_number"],
+                "excerpt": c["content"][:220],
+            }
+            for c in rag_chunks
+        ]
 
     web_sources: list[dict] = []
     web_notice = ""
     local_place_context: Optional[dict[str, Any]] = None
 
-    if isinstance(local_intent, dict) and local_intent.get("is_local_request"):
+    if is_local_turn:
         if local_intent.get("detail_only_followup") and local_intent.get("previous_places"):
             place_research = {
                 "available": True,
@@ -744,7 +751,7 @@ def stream_gemini_reply(
                 "category": local_intent.get("category") or "general_place",
                 "filters": local_intent.get("filters") or {},
                 "places": local_intent.get("previous_places") or [],
-                "web_sources": [],
+                "web_sources": list(local_intent.get("previous_web_sources") or []),
                 "reason": "",
             }
         else:
@@ -835,7 +842,22 @@ def stream_gemini_reply(
         .order_by(Message.id.asc())
         .all()
     )
-    clean_history = [r for r in prior_rows if not _is_error_message(r)]
+    clean_history = []
+    skip_prev_user_rag = False
+    for r in reversed(prior_rows):
+        if _is_error_message(r):
+            continue
+        rmeta = r.metadata_json if isinstance(r.metadata_json, dict) else {}
+        if is_local_turn:
+            # Exclude previous RAG document Q&A turns from leaking into local-place context
+            if r.role == "assistant" and rmeta.get("citations"):
+                skip_prev_user_rag = True
+                continue
+            if r.role == "user" and skip_prev_user_rag:
+                skip_prev_user_rag = False
+                continue
+        clean_history.append(r)
+    clean_history.reverse()
     trimmed = trim_conversation_history(clean_history, max_messages=14, max_chars=9000)
 
     llm_messages = [{"role": "system", "content": system_prompt}]

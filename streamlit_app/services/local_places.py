@@ -88,7 +88,11 @@ _DETAIL_ONLY_FOLLOWUP_RE = re.compile(
 )
 
 _NON_PLACE_GUARD_RE = re.compile(
-    r"\b(?:python|javascript|sql|algorithm|flowchart|diagram|uploaded\s+(?:pdf|doc|docx|pptx|file)|from\s+the\s+(?:pdf|document|file))\b",
+    r"\b(?:python|javascript|sql|algorithm|flowchart|diagram|"
+    r"(?:uploaded|attached|selected|this|the)\s+(?:pdf|doc|docx|pptx|ppt|presentation|slides?|file)|"
+    r"from\s+(?:the|this|my)\s+(?:pdf|pptx|ppt|presentation|slides?|document|file)|"
+    r"in\s+(?:the|this|my)\s+(?:pdf|pptx|ppt|presentation|slides?|document|file)|"
+    r"on\s+page\s+\d+)\b",
     re.IGNORECASE,
 )
 
@@ -211,6 +215,7 @@ def parse_local_place_intent(
                 "near_me": False,
                 "filters": merged_filters,
                 "previous_places": previous_context.get("places") or [],
+                "previous_web_sources": previous_context.get("web_sources") or [],
                 "query_text": cleaned,
             }
 
@@ -232,6 +237,7 @@ def parse_local_place_intent(
             "near_me": near_me,
             "filters": filters,
             "previous_places": (previous_context.get("places") or []) if has_prev and previous_context else [],
+            "previous_web_sources": (previous_context.get("web_sources") or []) if has_prev and previous_context else [],
             "query_text": cleaned,
         }
 
@@ -251,17 +257,38 @@ def parse_local_place_intent(
             "near_me": near_me or bool(merged_filters.get("nearby") and not location),
             "filters": merged_filters,
             "previous_places": previous_context.get("places") or [],
+            "previous_web_sources": previous_context.get("web_sources") or [],
             "query_text": cleaned,
         }
 
     return None
 
 
-def _build_google_maps_link(name: str, address: str = "", lat: Optional[float] = None, lon: Optional[float] = None) -> str:
+def _sanitize_http_url(raw_url: str) -> str:
+    cleaned = (raw_url or "").strip().replace(" ", "%20").replace("\n", "").replace("\r", "")
+    if not cleaned.startswith(("http://", "https://")):
+        return ""
+    return cleaned.replace("(", "%28").replace(")", "%29")
+
+
+def _build_google_maps_link(
+    name: str,
+    location_or_address: str = "",
+    lat: Optional[float] = None,
+    lon: Optional[float] = None,
+) -> str:
+    clean_name = (name or "").strip()
+    clean_loc = (location_or_address or "").strip()
+    if clean_name:
+        query = (
+            clean_name
+            if (not clean_loc or clean_loc.lower() in clean_name.lower())
+            else f"{clean_name} {clean_loc}"
+        )
+        return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}"
     if lat is not None and lon is not None:
         return f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
-    query = f"{name} {address}".strip()
-    return f"https://www.google.com/maps/search/?api=1&query={quote_plus(query)}" if query else ""
+    return f"https://www.google.com/maps/search/?api=1&query={quote_plus(clean_loc)}" if clean_loc else ""
 
 
 async def reverse_geocode_coordinates(lat: float, lon: float) -> str:
@@ -357,22 +384,26 @@ async def search_nominatim_places(
             p_lat, p_lon = None, None
 
         address = str(item.get("display_name") or "").strip()
-        website = str(ext.get("website") or ext.get("contact:website") or "").strip()
-        if website and not website.startswith(("http://", "https://")):
-            website = ""
+        website = _sanitize_http_url(str(ext.get("website") or ext.get("contact:website") or ""))
         opening_hours = str(ext.get("opening_hours") or "").strip()
+        maps_url = _build_google_maps_link(name, address or location, p_lat, p_lon)
+        osm_place_url = (
+            f"https://www.openstreetmap.org/{item.get('osm_type', 'node')}/{item['osm_id']}"
+            if item.get("osm_id") and item.get("osm_type") in ("node", "way", "relation")
+            else maps_url
+        )
 
         places.append(
             {
                 "name": name,
-                "address": address or "Unverified",
-                "rating": "Unverified from live results",
-                "review_count": "Unverified",
+                "address": address or "Unavailable",
+                "rating": "Not verified",
+                "review_count": "Not verified",
                 "price": "Unavailable",
-                "opening_hours": opening_hours or "Unverified — check link",
-                "maps_url": _build_google_maps_link(name, address, p_lat, p_lon),
+                "opening_hours": opening_hours or "Not verified",
+                "maps_url": maps_url,
                 "website_url": website,
-                "source_url": website or _build_google_maps_link(name, address, p_lat, p_lon),
+                "source_url": website or osm_place_url,
                 "source_type": "OpenStreetMap Nominatim",
                 "extra_tags": {
                     k: v
@@ -384,7 +415,11 @@ async def search_nominatim_places(
     return places
 
 
-def _extract_jsonld_places_from_html(html: str, source_url: str) -> list[dict[str, Any]]:
+def _extract_jsonld_places_from_html(
+    html: str,
+    source_url: str,
+    default_location: str = "",
+) -> list[dict[str, Any]]:
     """Extract genuine Schema.org JSON-LD LocalBusiness/Restaurant/Attraction objects from retrieved HTML."""
     found: list[dict[str, Any]] = []
     if not html:
@@ -439,21 +474,21 @@ def _extract_jsonld_places_from_html(html: str, source_url: str) -> list[dict[st
             else:
                 oh_str = ""
 
-            official = str(node.get("url") or "").strip()
-            if official and not official.startswith(("http://", "https://")):
-                official = ""
+            official = _sanitize_http_url(str(node.get("url") or ""))
+            safe_source = _sanitize_http_url(source_url)
+            maps_url = _build_google_maps_link(name, address or default_location)
 
             found.append(
                 {
                     "name": name,
-                    "address": address or "Unverified",
-                    "rating": str(rating_val) if rating_val not in (None, "") else "Unverified from live results",
-                    "review_count": str(rev_cnt) if rev_cnt not in (None, "") else "Unverified",
+                    "address": address or "Unavailable",
+                    "rating": str(rating_val) if rating_val not in (None, "") else "Not verified",
+                    "review_count": str(rev_cnt) if rev_cnt not in (None, "") else "Not verified",
                     "price": price or "Unavailable",
-                    "opening_hours": oh_str or "Unverified — check link",
-                    "maps_url": _build_google_maps_link(name, address),
-                    "website_url": official or source_url,
-                    "source_url": source_url,
+                    "opening_hours": oh_str or "Not verified",
+                    "maps_url": maps_url,
+                    "website_url": official or safe_source,
+                    "source_url": safe_source or official or maps_url,
                     "source_type": "Schema.org Live Webpage",
                 }
             )
@@ -472,7 +507,7 @@ def _extract_jsonld_places_from_html(html: str, source_url: str) -> list[dict[st
     return found[:6]
 
 
-async def _fetch_jsonld_from_url(url: str) -> list[dict[str, Any]]:
+async def _fetch_jsonld_from_url(url: str, default_location: str = "") -> list[dict[str, Any]]:
     if not _is_safe_public_url(url):
         return []
     try:
@@ -484,7 +519,7 @@ async def _fetch_jsonld_from_url(url: str) -> list[dict[str, Any]]:
             resp = await client.get(url)
         if resp.status_code != 200 or "html" not in (resp.headers.get("content-type", "").lower()):
             return []
-        return _extract_jsonld_places_from_html(resp.text[:160000], url)
+        return _extract_jsonld_places_from_html(resp.text[:160000], url, default_location=default_location)
     except Exception:
         return []
 
@@ -598,7 +633,14 @@ async def search_live_local_places(
             search_query = fallback_q
             web_res = await run_web_research(search_query, max_results=5)
     web_available = bool(web_res.get("available"))
-    web_sources = list(web_res.get("results") or [])
+    web_sources = []
+    for raw_src in list(web_res.get("results") or []):
+        safe_u = _sanitize_http_url(str(raw_src.get("url") or ""))
+        if not safe_u:
+            continue
+        item = dict(raw_src)
+        item["url"] = safe_u
+        web_sources.append(item)
 
     extracted_places: list[dict[str, Any]] = []
     # 1. Structured JSON-LD extraction from top safe retrieved pages
@@ -606,7 +648,14 @@ async def search_live_local_places(
         src_url = str(src.get("url") or "").strip()
         if not src_url:
             continue
-        extracted_places.extend(await _fetch_jsonld_from_url(src_url))
+        jsonld_items = await _fetch_jsonld_from_url(src_url, default_location=location_label)
+        if not jsonld_items and src_url:
+            # Compatibility with helpers mocked with single positional argument
+            try:
+                jsonld_items = await _fetch_jsonld_from_url(src_url)  # type: ignore[misc]
+            except TypeError:
+                pass
+        extracted_places.extend(jsonld_items)
         # Ensure we also grab rich webpage excerpt if not already populated
         if not src.get("excerpt"):
             exc = await fetch_webpage_excerpt(src_url)
@@ -699,12 +748,12 @@ def build_local_places_system_prompt(
     for idx, p in enumerate(places[:8], start=1):
         lines = [
             f"[Place #{idx}] Name: {p.get('name')}",
-            f"Address: {p.get('address') or 'Unverified'}",
-            f"Rating: {p.get('rating') or 'Unverified from live results'} | Review Count: {p.get('review_count') or 'Unverified'}",
+            f"Address: {p.get('address') or 'Unavailable'}",
+            f"Rating: {p.get('rating') or 'Not verified'} | Review Count: {p.get('review_count') or 'Not verified'}",
             f"Approx. Price: {p.get('price') or 'Unavailable'}",
-            f"Verified Opening Hours: {p.get('opening_hours') or 'Unverified — check link'}",
-            f"Google Maps Link: {p.get('maps_url') or 'Unavailable'}",
-            f"Official Website / Source: {p.get('website_url') or p.get('source_url') or 'Unavailable'}",
+            f"Verified Opening Hours: {p.get('opening_hours') or 'Not verified'}",
+            f"Google Maps Search Link: {p.get('maps_url') or 'Unavailable'}",
+            f"Source Used ({p.get('source_type') or 'Live Web'}): {p.get('website_url') or p.get('source_url') or 'Unavailable'}",
         ]
         if p.get("extra_tags"):
             lines.append(f"Tags: {json.dumps(p['extra_tags'])}")
@@ -720,22 +769,24 @@ def build_local_places_system_prompt(
     mode_note = (
         "This is a follow-up question about the previously searched places. "
         if detail_only_followup
-        else "Present the best verified local recommendations in clean markdown in Chat. "
+        else "Present verified local recommendations cleanly in normal chat. "
     )
     return (
         "You are AIVORA, an honest real-time local discovery assistant.\n"
         f"{mode_note}\n"
         f"Category: {category} | Area: {location_label} | Active Filters: {filter_summary}\n\n"
-        "STRICT FACTUALITY RULES:\n"
+        "STRICT FACTUALITY & CITATION RULES:\n"
         "1. Recommend ONLY real places grounded in the VERIFIED LIVE DATA below. Never invent places.\n"
-        "2. For every place you recommend, clearly list:\n"
-        "   - **Place Name** (with brief 1-sentence reason matching active filters)\n"
-        "   - **Address** (if missing in data, explicitly write `Unavailable / Unverified`)\n"
-        "   - **Rating & Review Count** (if missing in data, explicitly write `Unverified from live sources` — NEVER guess stars or review counts)\n"
-        "   - **Approximate Price** (if missing, write `Unavailable`)\n"
-        "   - **Opening Hours** (if missing, write `Unverified — check official link`)\n"
-        "   - **Links**: include clickable markdown link(s) to Google Maps (`maps_url`) and official website/source URL when available.\n"
-        "3. Never generate PDF or PPTX output unless explicitly requested.\n\n"
+        "2. Do NOT use or mention any uploaded PDF/PPTX/DOCX documents.\n"
+        "3. Never call ratings 'Google Maps averages' or 'Google Maps ratings' unless explicitly sourced from Google Maps.\n"
+        "4. For every place recommended, clearly show:\n"
+        "   - **Place Name** + brief 1-sentence reason matching active filters\n"
+        "   - **Address** (`Unavailable` if not in data)\n"
+        "   - **Rating & Review Count** (`Not verified` if missing — NEVER invent stars or review counts)\n"
+        "   - **Approximate Price** (`Unavailable` if missing)\n"
+        "   - **Opening Hours** (`Not verified` if missing)\n"
+        "   - **Source & Links**: cite the actual retrieved source (`source_url` / web source title & URL) and include the Google Maps search link for that exact business name and location.\n"
+        "5. Never generate PDF or PPTX output unless explicitly requested.\n\n"
         "=== VERIFIED PLACE RECORDS ===\n"
         + ("\n\n".join(evidence_blocks) if evidence_blocks else "No direct structured place records.")
         + "\n\n=== LIVE WEB SEARCH EXCERPTS ===\n"

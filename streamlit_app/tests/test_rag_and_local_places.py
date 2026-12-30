@@ -237,8 +237,8 @@ def test_task2_local_place_intent_filters_geo_and_anti_hallucination(tmp_path: P
             "reason": "",
         }
 
-    async def fake_fetch_jsonld(url):
-        return _extract_jsonld_places_from_html(sample_html, url)
+    async def fake_fetch_jsonld(url, default_location=""):
+        return _extract_jsonld_places_from_html(sample_html, url, default_location=default_location)
 
     class FakeGeoTransport(httpx.MockTransport):
         pass
@@ -276,9 +276,17 @@ def test_task2_local_place_intent_filters_geo_and_anti_hallucination(tmp_path: P
     names = [p["name"] for p in granted_res["places"]]
     assert "Third Wave Roasters" in names and "Green Bean Vegetarian Cafe" in names
     green_bean = next(p for p in granted_res["places"] if p["name"] == "Green Bean Vegetarian Cafe")
-    assert green_bean["rating"] == "Unverified from live results"
-    assert green_bean["opening_hours"] == "Unverified — check link"
+    assert green_bean["rating"] == "Not verified"
+    assert green_bean["review_count"] == "Not verified"
+    assert green_bean["price"] == "Unavailable"
+    assert green_bean["opening_hours"] == "Not verified"
     assert "google.com/maps/search" in green_bean["maps_url"]
+    assert "Green+Bean+Vegetarian+Cafe" in green_bean["maps_url"]
+    assert "google.com/maps/search" in granted_res["places"][0]["maps_url"]
+    assert "Third+Wave+Roasters" in granted_res["places"][0]["maps_url"]
+
+    prompt_text = build_local_places_system_prompt(research=granted_res, filters=r2["filters"])
+    assert "Google Maps averages" in prompt_text and "Not verified" in prompt_text and "Unavailable" in prompt_text
 
 
 def test_task2_local_places_multiturn_followup_end_to_end(tmp_path: Path, monkeypatch):
@@ -395,3 +403,179 @@ def test_task2_local_places_multiturn_followup_end_to_end(tmp_path: Path, monkey
         assert len(seen_queries) == 2
         assert "09:00-23:00" in captured_sys[-1]
         assert db.query(GeneratedFile).filter(GeneratedFile.user_id == u["id"]).count() == 0
+
+
+def test_local_places_after_pptx_rag_never_inherits_document_citations_and_renders_separate_sections(
+    tmp_path: Path, monkeypatch
+):
+    from pptx import Presentation
+    import io
+    import ui.message_renderer as mr_mod
+    from app.database.session import SessionLocal
+
+    _setup_test_env(tmp_path)
+
+    # Create a real 4-page PPTX containing words like Bengaluru / Page 4 to simulate previous RAG conversation
+    prs = Presentation()
+    for idx in range(4):
+        sl = prs.slides.add_slide(prs.slide_layouts[1])
+        sl.shapes.title.text = f"Enterprise Architecture Slide {idx + 1}"
+        sl.placeholders[1].text = (
+            "Bengaluru vegetarian cafe metrics case study slide four software engineering."
+            if idx == 3
+            else f"Overview module {idx + 1} system design."
+        )
+    buf = io.BytesIO()
+    prs.save(buf)
+    pptx_bytes = buf.getvalue()
+
+    async def fake_search_places(intent, browser_geo=None):
+        return {
+            "available": True,
+            "awaiting_location": False,
+            "location_label": "Bengaluru",
+            "category": "cafe",
+            "filters": {"vegetarian": True},
+            "places": [
+                {
+                    "name": "Green Theory Cafe",
+                    "address": "Convent Road, Bengaluru",
+                    "rating": "Not verified",
+                    "review_count": "Not verified",
+                    "price": "Unavailable",
+                    "opening_hours": "Not verified",
+                    "maps_url": "https://www.google.com/maps/search/?api=1&query=Green+Theory+Cafe+Bengaluru",
+                    "website_url": "https://greentheory.example.com",
+                    "source_url": "https://greentheory.example.com",
+                    "source_type": "OpenStreetMap Nominatim",
+                }
+            ],
+            "web_sources": [
+                {
+                    "title": "Top Vegetarian Cafes in Bengaluru",
+                    "url": "https://guide.example.org/veg-cafes-blr",
+                    "snippet": "Green Theory on Convent Road.",
+                }
+            ],
+            "reason": "",
+        }
+
+    captured_sys = []
+
+    class FakeMixedProvider:
+        last_used_model = "gemini-3.1-flash-lite"
+
+        async def stream_chat(self, model, messages, images_base64=None, metadata_out=None):
+            captured_sys.append(messages[0]["content"])
+            if isinstance(metadata_out, dict):
+                metadata_out["actual_model"] = model
+            yield "Grounded reply."
+
+    monkeypatch.setattr(chat_svc, "search_live_local_places", fake_search_places)
+    monkeypatch.setattr(chat_svc, "get_active_provider", lambda _p="gemini": FakeMixedProvider())
+
+    with SessionLocal() as db:
+        _, u = register_account(db, username="mix_u", email="mix@example.com", full_name="MU", password="Password123!")
+        doc = upload_user_document(db, u["id"], "deck.pptx", pptx_bytes)
+
+        # Turn 1: Normal PPTX RAG question MUST keep accurate Page 4 document citation
+        conv, u1, eff1 = prepare_turn_messages(
+            db, user_id=u["id"], conversation_id=None, prompt="Explain what page 4 of the uploaded PPTX says about Bengaluru."
+        )
+        r_rag = classify_turn_route(
+            db, user_id=u["id"], conversation_id=conv.id, prompt=eff1, has_selected_docs=True
+        )
+        assert r_rag["route"] == "chat"
+        rag_meta = {}
+        "".join(
+            stream_gemini_reply(
+                db,
+                user_id=u["id"],
+                conversation_id=conv.id,
+                user_message_id=u1.id,
+                prompt=eff1,
+                document_ids=[doc["id"]],
+                result_out=rag_meta,
+            )
+        )
+        assert rag_meta["citations"] and rag_meta["citations"][0]["filename"] == "deck.pptx"
+        assert rag_meta["citations"][0]["page_number"] == 4
+
+        # Turn 2: Same conversation, with PPTX STILL selected in document_ids!
+        # Asking for vegetarian cafes in Bengaluru MUST route to local_places, NEVER emit document citations!
+        _, u2, eff2 = prepare_turn_messages(
+            db, user_id=u["id"], conversation_id=conv.id, prompt="Recommend vegetarian cafes in Bengaluru"
+        )
+        r_lp = classify_turn_route(
+            db, user_id=u["id"], conversation_id=conv.id, prompt=eff2, has_selected_docs=True
+        )
+        assert r_lp["route"] == "local_places"
+
+        lp_meta = {}
+        "".join(
+            stream_gemini_reply(
+                db,
+                user_id=u["id"],
+                conversation_id=conv.id,
+                user_message_id=u2.id,
+                prompt=eff2,
+                document_ids=[doc["id"]],  # Old PPTX still checked in UI!
+                local_intent=r_lp["local_intent"],
+                result_out=lp_meta,
+            )
+        )
+        assert lp_meta["citations"] == []
+        assert "Enterprise Architecture" not in captured_sys[-1]
+        assert lp_meta["web_sources"][0]["url"] == "https://guide.example.org/veg-cafes-blr"
+        assert lp_meta["local_places"]["places"][0]["name"] == "Green Theory Cafe"
+
+    # Verify UI attachment renderer shows Retrieved Web Sources + Verified Place Map & Official Links,
+    # and suppresses Document Citations even if stale citations were somehow present
+    expanders_seen = []
+    markdowns_seen = []
+    captions_seen = []
+
+    class FakeExpander:
+        def __init__(self, label):
+            expanders_seen.append(label)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(mr_mod.st, "expander", lambda lbl, **kw: FakeExpander(lbl))
+    monkeypatch.setattr(mr_mod.st, "markdown", lambda txt, **kw: markdowns_seen.append(txt))
+    monkeypatch.setattr(mr_mod.st, "caption", lambda txt, **kw: captions_seen.append(txt))
+
+    mr_mod.render_message_attachments(
+        user_id=1,
+        msg={
+            "id": 999,
+            "role": "assistant",
+            "metadata": {
+                "citations": [{"filename": "deck.pptx", "page_number": 4, "excerpt": "stale"}],
+                "web_sources": lp_meta["web_sources"],
+                "local_places": lp_meta["local_places"],
+            },
+        },
+    )
+    assert any(e.startswith("Retrieved Web Sources") for e in expanders_seen)
+    assert any(e.startswith("Verified Place Map & Official Links") for e in expanders_seen)
+    assert not any(e.startswith("Document Citations") for e in expanders_seen)
+    assert any("Google Maps" in m and "Green+Theory+Cafe+Bengaluru" in m for m in markdowns_seen)
+    assert any("Source / Official Link" in m and "https://greentheory.example.com" in m for m in markdowns_seen)
+    assert any("Not verified" in c and "Unavailable" in c for c in captions_seen)
+
+    # Confirm normal RAG message DOES still render Document Citations
+    expanders_seen.clear()
+    mr_mod.render_message_attachments(
+        user_id=1,
+        msg={
+            "id": 1000,
+            "role": "assistant",
+            "metadata": {"citations": rag_meta["citations"]},
+        },
+    )
+    assert any(e.startswith("Document Citations") for e in expanders_seen)

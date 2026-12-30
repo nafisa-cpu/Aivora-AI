@@ -129,8 +129,10 @@ def render_message_attachments(
             else:
                 st.warning("Generated file is no longer present on disk (ephemeral storage reset). Ask AIVORA to create a new version.")
 
-    # 4. Document Citations (RAG)
-    citations = meta.get("citations") or []
+    is_local_turn = isinstance(meta.get("local_places"), dict)
+
+    # 4. Document Citations (RAG) — never shown on local-place recommendation turns
+    citations = [] if is_local_turn else (meta.get("citations") or [])
     if citations:
         with st.expander(f"Document Citations ({len(citations)})"):
             for cit in citations:
@@ -139,35 +141,49 @@ def render_message_attachments(
                 if cit.get("excerpt"):
                     st.caption(cit["excerpt"])
 
-    # 5. Web Research Sources & Notice
+    # 5. Retrieved Web Sources (separate section)
     web_sources = meta.get("web_sources") or []
     web_notice = meta.get("web_notice") or ""
     if web_sources:
         with st.expander(f"Retrieved Web Sources ({len(web_sources)})"):
             for src in web_sources:
                 title = src.get("title") or src.get("url") or "Source"
-                url = src.get("url") or ""
-                st.markdown(f"- [{title}]({url})")
+                url = str(src.get("url") or "").strip().replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+                if url.startswith(("http://", "https://")):
+                    st.markdown(f"- [{title}]({url})")
+                else:
+                    st.markdown(f"- {title}")
                 if src.get("snippet"):
                     st.caption(src["snippet"])
     elif web_notice:
         st.caption(f"Web research note: {web_notice}")
 
-    # 6. Verified Local Place Links (when available)
+    # 6. Verified Place Map & Official Links (separate section)
     local_places = meta.get("local_places")
-    if isinstance(local_places, dict) and local_places.get("places"):
-        places_list = local_places["places"]
+    if isinstance(local_places, dict) and not local_places.get("awaiting_location"):
+        places_list = local_places.get("places") or []
         with st.expander(f"Verified Place Map & Official Links ({len(places_list)})"):
+            if not places_list:
+                st.caption("No structured business entries were extracted directly; see Retrieved Web Sources above for verified links.")
             for pl in places_list:
                 name = pl.get("name") or "Place"
-                addr = pl.get("address") or "Address unverified"
-                maps_u = pl.get("maps_url") or ""
-                web_u = pl.get("website_url") or ""
+                addr = pl.get("address") or "Unavailable"
+                rating = pl.get("rating") or "Not verified"
+                rev = pl.get("review_count") or "Not verified"
+                price = pl.get("price") or "Unavailable"
+                hours = pl.get("opening_hours") or "Not verified"
+                src_type = pl.get("source_type") or "Live Search"
+
+                maps_u = str(pl.get("maps_url") or "").strip().replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+                web_u = str(pl.get("website_url") or pl.get("source_url") or "").strip().replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+
                 links_md = []
-                if maps_u:
+                if maps_u.startswith(("http://", "https://")):
                     links_md.append(f"[Google Maps]({maps_u})")
-                if web_u:
-                    links_md.append(f"[Website / Source]({web_u})")
-                link_str = " • ".join(links_md) if links_md else "No external link verified"
-                st.markdown(f"**{name}** — {link_str}")
-                st.caption(f"Address: {addr} | Opening Hours: {pl.get('opening_hours') or 'Unverified'}")
+                if web_u.startswith(("http://", "https://")):
+                    links_md.append(f"[Source / Official Link]({web_u})")
+                link_str = " • ".join(links_md) if links_md else "No external link available"
+                st.markdown(f"**{name}** ({src_type}) — {link_str}")
+                st.caption(
+                    f"Address: {addr} | Rating: {rating} (Reviews: {rev}) | Price: {price} | Hours: {hours}"
+                )
